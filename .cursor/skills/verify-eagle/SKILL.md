@@ -59,7 +59,8 @@ python -m pytest
 `.cursor/skills/verify-eagle/verify.sh` does that install, lint, and pytest
 itself, then starts whatever surfaces exist.
 
-Engine, only when `eagle/` is in the tree:
+Engine, only when `eagle/__main__.py` is in the tree. An `eagle/` directory
+that only contains `eagle/dashboard/` is not the engine.
 
 1. Run `python -m eagle --help` and require exit 0. Save the text under the
    evidence directory.
@@ -87,7 +88,10 @@ Ready signal: the process stays up and its log prints an `http://127.0.0.1`
 or `http://localhost` URL that returns HTTP 200. Do not treat some other
 program already bound to port 8050 as this dashboard.
 
-If `eagle/` is missing, print `not present on this ref` for the engine start.
+If `eagle/__main__.py` is missing, print `not present on this ref` for
+`python -m eagle --help` and for the engine start. Do not run the help
+command in that case. If that file is present and `--help` exits non-zero,
+that is a `FAIL`.
 If the dashboard path is missing, print `not present on this ref` for the
 dashboard start. Do not exit the whole harness solely for that absence when
 the checks that do exist have passed.
@@ -104,10 +108,13 @@ Check:
 
 - Python is 3.11 or newer.
 - `config.yaml` and `.env` are not tracked by git.
-- `config.example.yaml` is not gitignored (the file itself may still be
-  absent on a scaffold ref; that absence is `not present on this ref`).
-- When the example file exists, parse it with PyYAML and report top-level
-  keys only. Never print values.
+- `config.example.yaml` is not gitignored. This checks the ignore rule, so
+  it still runs when the file is absent. A tracked ignore of that path is a
+  `FAIL` whether or not the file is in the tree.
+- When `config.example.yaml` is absent, every step that opens it prints
+  `not present on this ref`. When the file is present, parse it with PyYAML
+  and report top-level keys only. Never print values. A parse error, or a
+  missing interpreter when the file is present, is a `FAIL`.
 - Import `tqsdk`, `yaml`, `pydantic` (v2), `dash`, and `plotly`.
 - Construct `TqSim(init_balance=1000000)` and a short `TqBacktest` window
   with credential env vars removed. Do not call `TqApi`.
@@ -127,10 +134,17 @@ Drive with real commands, not a description of them.
 - Config: `cp config.example.yaml config.yaml` only when the example exists,
   then leave the copy untracked. Do not commit it. If the example is absent,
   say `not present on this ref`.
-- Trade history: if a `*.db` file exists, run `sqlite3 <file> .tables` and
-  stop there. Do not insert rows and do not create a database so the step
-  looks done. If `eagle/` is missing, or it is present but no database exists,
-  say `not present on this ref`.
+- Trade history: if `config.yaml` exists, or else if `config.example.yaml`
+  exists, read `storage.db_path` with PyYAML and run `sqlite3` on that path
+  only. A relative path is resolved from the repository root. If that file
+  is not in the checkout, say `not present on this ref` and do not search
+  for a different database. If the config file is present but
+  `storage.db_path` cannot be read, or the path exists and is not a file,
+  or `sqlite3` fails on a file that is there, that is a `FAIL`. If neither
+  config file exists, search the checkout for `*.db` and `*.sqlite3`,
+  including `data/eagle.sqlite3`, and skip `.git`, `.venv`, and
+  `*.egg-info`. No hit is `not present on this ref`. Do not insert rows and
+  do not create a database so the step looks done.
 - Dashboard: when the ready URL exists, open it with headless Chromium via
   Playwright and save a full-page screenshot:
 

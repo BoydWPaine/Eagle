@@ -27,13 +27,13 @@ broker login when mode is sim or backtest.
 What the harness does:
 
 - Pytest and the doctor probe construct `TqSim(init_balance=1000000)` and a short `TqBacktest` window in a process with `TQ_*` and `TQSDK*` removed. They do not call `TqApi`.
-- If `eagle/` is missing, the start step prints `not present on this ref` and does not pretend the engine ran.
-- If `eagle/` is present, the harness runs `python -m eagle --help` (must exit 0), then starts sim or backtest only when help mentions that mode. The child process group is recorded in the evidence `pids` file.
+- If `eagle/__main__.py` is missing, `python -m eagle --help` and the start step print `not present on this ref` and do not pretend the engine ran. `eagle/dashboard/` alone is not that file.
+- If `eagle/__main__.py` is present, the harness runs `python -m eagle --help`. Exit 0 is required; a non-zero exit is a failure. It then starts sim or backtest only when help mentions that mode. The child process group is recorded in the evidence `pids` file.
 - Ready means the process is still up after about 8 seconds with no traceback, or it exits 0 with no traceback.
 
 ## Gotchas
 
-- A skip from `pytest.importorskip("eagle")` is not a successful engine run. Once `import eagle` works, `python -m eagle --help` must exit 0 for real.
+- A skip from `pytest.importorskip("eagle.__main__")` is not a successful engine run. `import eagle` can succeed when only the dashboard package is present. Once `eagle.__main__` imports, `python -m eagle --help` must exit 0 for real.
 - Do not start the engine just because the directory exists if `--help` has no sim or backtest wording. The harness fails that case so it cannot open a live session by accident.
 - `TqSim(init_balance=0)` is rejected by TqSdk. Backtest start and end must be `date` or `datetime` values, and the end of the window is after the start.
 - Opening `TqApi` is not part of this check. The hosted API can require an account and the network even when the account object is `TqSim`.

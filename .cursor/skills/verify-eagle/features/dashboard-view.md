@@ -32,7 +32,7 @@ What the harness does:
 ## Gotchas
 
 - On the scaffold ref the dashboard is not in the tree. Quote the `not present on this ref` line. Do not add `eagle/dashboard` just to capture a screenshot.
-- `pytest.importorskip("eagle")` skips the dashboard import test until the package exists. After that, `import eagle.dashboard` must succeed; a skip is not a green dashboard.
+- `pytest.importorskip("eagle.dashboard")` skips only the dashboard import test, and only until that module exists. After it imports, `dashboard.__name__` must be `eagle.dashboard`. A skip is not a green dashboard. The engine help test skips on its own via `eagle.__main__`.
 - Playwright is not a project dependency. The harness installs it only when it is about to photograph a live page.
 - Cleanup stops the dashboard pid this run recorded. It does not free a port by killing unrelated processes.
 - The screenshot stays in `/tmp`. Do not commit it.

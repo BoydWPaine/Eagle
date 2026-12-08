@@ -4,15 +4,15 @@ The engine records orders and trades in a local SQLite database. The schema is o
 
 ## Sub-features
 
-- A SQLite file written by the engine (expected under `data/` or another runtime path, with a `.db` suffix).
+- A SQLite file written by the engine. The path is `storage.db_path` in `config.yaml`, or in `config.example.yaml` when the local file is absent. The engine example uses `eagle.sqlite3`. An offline run with no config file uses `data/eagle.sqlite3`.
 - Tables for the orders and trades the backend defines.
 - Read-only inspection of table names after a sim or backtest run.
-- The file stays out of git (`*.db` and `data/` are ignored).
+- The file stays out of git (`*.db`, `*.sqlite3`, `eagle.sqlite3`, and `data/` are ignored).
 
 ## How to get to it (user POV)
 
 1. Run the engine in sim or backtest long enough for it to record something (`python -m eagle`).
-2. Find the database the process created. Do not point a tool at a database you created by hand and call it the engine history.
+2. Open the database named by `storage.db_path` in `config.yaml`, or in `config.example.yaml` if you have not copied a local config. Do not point a tool at a different file and call it the engine history.
 3. Inspect it without writing:
 
 ```bash
@@ -29,9 +29,11 @@ sqlite3 path/to/history.db ".tables"
 
 What the harness does:
 
-- If `eagle/` is missing, it prints `not present on this ref` and does not create a `.db` file.
-- If `eagle/` is present but no `*.db` file exists outside `.venv` and `.git`, it prints `not present on this ref`. Absence of history after a run that never traded is not a failure and not a pass.
-- If a database exists, it runs `sqlite3 <file> .tables` only. It does not insert rows, update schema, or print row values (those can contain account identifiers).
+- If `config.yaml` or `config.example.yaml` exists, it reads `storage.db_path` with PyYAML (already a project dependency) and checks that path. `config.yaml` wins when both exist. A relative path is resolved from the repository root. It does not print other config values.
+- If that configured file is missing, it prints `not present on this ref` and does not search the tree for a different database. The configured path is the one this ref claims to use.
+- If the config file is present but `storage.db_path` cannot be read, the path is not a file, `sqlite3` is missing, or `sqlite3` cannot list tables, the step fails.
+- If neither config file exists, it searches for `*.db` and `*.sqlite3`, including `data/eagle.sqlite3`, and skips `.git`, `.venv`, and `*.egg-info`. No hit prints `not present on this ref`. It does not create a database.
+- When a database file is found by either path, it runs `sqlite3 <file> .tables` only. It does not insert rows, update schema, or print row values (those can contain account identifiers).
 
 ## Gotchas
 

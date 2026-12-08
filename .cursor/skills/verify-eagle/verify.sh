@@ -268,10 +268,17 @@ run_lint_and_tests() {
   else
     mark_fail "pytest"
   fi
-  if eagle_tree_present; then
-    say "eagle/ is on this ref; pytest eagle smoke tests are expected to run, not skip"
+  # Each smoke test importorskips only its own module. Say so per file,
+  # including when eagle/ exists solely because the other lane landed.
+  if [[ -f "$ROOT/eagle/__main__.py" ]]; then
+    say "eagle/__main__.py is on this ref; test_eagle_help_exits_zero is expected to run, not skip"
   else
-    mark_absent "pytest eagle/dashboard smoke tests (importorskip until eagle imports; pytest itself ran)"
+    mark_absent "test_eagle_help_exits_zero (no eagle/__main__.py; pytest importorskip)"
+  fi
+  if dashboard_tree_present; then
+    say "eagle/dashboard is on this ref; test_eagle_dashboard_importable is expected to run, not skip"
+  else
+    mark_absent "test_eagle_dashboard_importable (no eagle/dashboard; pytest importorskip)"
   fi
 }
 
@@ -317,8 +324,10 @@ choose_engine_command() {
 
 start_engine() {
   local log pid rc cred_unset key upper alive
-  if ! eagle_tree_present; then
-    mark_absent "start CLI engine in sim/backtest mode (no eagle/ package)"
+  # eagle/dashboard alone makes eagle/ exist, but python -m eagle needs this file.
+  if [[ ! -f "$ROOT/eagle/__main__.py" ]]; then
+    mark_absent "python -m eagle --help (no eagle/__main__.py)"
+    mark_absent "start CLI engine in sim/backtest mode (no eagle/__main__.py)"
     return 0
   fi
   if [[ "$INSTALL_OK" -ne 1 ]]; then
@@ -577,24 +586,93 @@ PY
   fi
 }
 
+# Print the sqlite path named by storage.db_path. Relative paths are from the
+# repo root, which is the process cwd. Stdout is only that path.
+read_storage_db_path() {
+  local config_file="$1"
+  "$PY" -c '
+import sys
+from pathlib import Path
+
+import yaml
+
+config_path = Path(sys.argv[1])
+root = Path(sys.argv[2])
+data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+if not isinstance(data, dict):
+    raise SystemExit("config root is not a mapping")
+storage = data.get("storage")
+if not isinstance(storage, dict) or "db_path" not in storage:
+    raise SystemExit("storage.db_path is missing")
+db_path = storage["db_path"]
+if not isinstance(db_path, str) or not db_path.strip():
+    raise SystemExit("storage.db_path is empty")
+resolved = Path(db_path)
+if not resolved.is_absolute():
+    resolved = root / resolved
+print(resolved)
+' "$config_file" "$ROOT"
+}
+
 drive_trade_history() {
-  local db
-  if ! eagle_tree_present; then
-    mark_absent "trade history sqlite (no eagle/ package)"
-    return 0
+  local config_file="" config_label db db_path
+  # The file the engine would read wins. The example is the tracked template.
+  if [[ -f "$ROOT/config.yaml" ]]; then
+    config_file="$ROOT/config.yaml"
+  elif [[ -f "$ROOT/config.example.yaml" ]]; then
+    config_file="$ROOT/config.example.yaml"
   fi
-  db="$(find "$ROOT" -name '*.db' -not -path '*/.git/*' -not -path '*/.venv/*' -not -path '*/.egg-info/*' -print -quit 2>/dev/null || true)"
-  if [[ -z "$db" ]]; then
-    mark_absent "trade history sqlite (no .db file in the checkout)"
-    return 0
+
+  if [[ -n "$config_file" ]]; then
+    config_label="${config_file#"$ROOT"/}"
+    if [[ -z "${PY:-}" ]]; then
+      mark_fail "trade history sqlite did not run because ${config_label} is present but Python is not available to read storage.db_path"
+      return 0
+    fi
+    if ! db_path="$(read_storage_db_path "$config_file" 2>"$EVIDENCE/storage-db-path.err")"; then
+      say "----- storage.db_path from ${config_label} -----"
+      if [[ -f "$EVIDENCE/storage-db-path.err" ]]; then
+        tee -a "$LOG" <"$EVIDENCE/storage-db-path.err"
+      fi
+      mark_fail "could not read storage.db_path from ${config_label}"
+      return 0
+    fi
+    say "trade history config: ${config_label} storage.db_path=${db_path}"
+    if [[ ! -e "$db_path" ]]; then
+      mark_absent "trade history sqlite (storage.db_path ${db_path} from ${config_label} is not present on this ref)"
+      return 0
+    fi
+    if [[ ! -f "$db_path" ]]; then
+      mark_fail "storage.db_path ${db_path} from ${config_label} exists but is not a file"
+      return 0
+    fi
+    db="$db_path"
+  else
+    db="$(
+      find "$ROOT" -type f \( -name '*.db' -o -name '*.sqlite3' \) \
+        -not -path '*/.git/*' \
+        -not -path '*/.venv/*' \
+        -not -path '*/.egg-info/*' \
+        -print -quit 2>/dev/null || true
+    )"
+    if [[ -z "$db" ]]; then
+      mark_absent "trade history sqlite (no config.yaml or config.example.yaml, and no .db or .sqlite3 file in the checkout)"
+      return 0
+    fi
   fi
   if ! command -v sqlite3 >/dev/null 2>&1; then
     mark_fail "sqlite3 is not installed; found ${db}"
     return 0
   fi
   say "----- sqlite3 ${db} .tables -----"
-  sqlite3 "$db" ".tables" | tee -a "$LOG"
-  mark_pass "listed tables in ${db} (read-only)"
+  set -o pipefail
+  if sqlite3 "$db" ".tables" | tee -a "$LOG"; then
+    set +o pipefail
+    mark_pass "listed tables in ${db} (read-only)"
+  else
+    set +o pipefail
+    mark_fail "sqlite3 could not list tables in ${db}"
+  fi
 }
 
 drive_config() {
