@@ -28,8 +28,9 @@ What the harness does:
 
 - Pytest and the doctor probe construct `TqSim(init_balance=1000000)` and a short `TqBacktest` window in a process with `TQ_*` and `TQSDK*` removed. They do not call `TqApi`.
 - If `eagle/__main__.py` is missing, `python -m eagle --help` and the start step print `not present on this ref` and do not pretend the engine ran. `eagle/dashboard/` alone is not that file.
-- If `eagle/__main__.py` is present, the harness runs `python -m eagle --help`. Exit 0 is required; a non-zero exit is a failure. It then starts sim or backtest only when help mentions that mode. The child process group is recorded in the evidence `pids` file.
-- Ready means the process is still up after about 8 seconds with no traceback, or it exits 0 with no traceback.
+- If `eagle/__main__.py` is present, the harness runs `python -m eagle --help`. Exit 0 is required; a non-zero exit is a failure. It then starts sim or backtest only when help mentions that mode. The child process group is recorded in the evidence `pids` file and in `engine.pid`.
+- When `config.example.yaml` is also present, the harness writes `<evidence>/sim.config.yaml` with PyYAML before the start. `mode` is `sim`, `live_trading_confirmed` is false, credential fields are the token `blank` (this engine rejects an empty string), and `storage.db_path` is `<evidence>/eagle.sqlite3`. It starts `python -m eagle --config <evidence>/sim.config.yaml --mode sim`. `--config` and `--mode` are the flags `eagle/__main__.py` reads. `--mode sim` selects the offline feed. Help must document `--config` or the start fails.
+- Ready means the process is still up with no traceback, or it exits 0 with no traceback. Without a temp config the wait is about 8 seconds. With one, the harness keeps the process until `ticks` and `trades` both have rows, or until `min(90, max(12, ceil(poll_interval_seconds) * 2 + 20))` seconds. The offline feed sleeps `market.poll_interval_seconds` before the first quote.
 
 ## Gotchas
 
@@ -38,4 +39,5 @@ What the harness does:
 - `TqSim(init_balance=0)` is rejected by TqSdk. Backtest start and end must be `date` or `datetime` values, and the end of the window is after the start.
 - Opening `TqApi` is not part of this check. The hosted API can require an account and the network even when the account object is `TqSim`.
 - An immediate exit 0 is reported as a finished run. Read `engine.log` in the evidence directory and confirm it entered sim or backtest rather than printing usage and quitting.
-- Never pass credentials on the command line. The harness strips `TQ_*` and `TQSDK*` for the child only.
+- Never pass credentials on the command line. The harness strips `TQ_*` and `TQSDK*` for the child only. The temp config is written straight to the evidence directory with credential fields already set to `blank`, so the example's user and password strings are not stored there.
+- `--mode sim` is required for the offline feed. Starting with `--config` and no `--mode` follows the file's mode into a `TqSim` connect, which is not this check.

@@ -64,19 +64,38 @@ that only contains `eagle/dashboard/` is not the engine.
 
 1. Run `python -m eagle --help` and require exit 0. Save the text under the
    evidence directory.
-2. Start sim or backtest with no credentials. Prefer a flag the help text
-   actually documents (`--mode sim`, `--mode backtest`, `--sim`, `--backtest`).
-   If help mentions sim or backtest but no flag, start `python -m eagle` with
-   `EAGLE_MODE=sim` or `EAGLE_MODE=backtest`.
-3. Strip `TQ_*` and `TQSDK*` environment variables for that process. Do not
-   read `config.yaml` secrets into the command line. Do not construct a live
-   `TqApi`, and do not pass `TqAuth`.
-4. If help does not mention sim or backtest, do not start the process. That
+2. When `config.example.yaml` exists, write a sim config in the evidence
+   directory (not in the repo, and not as `config.yaml`). Load the example
+   with PyYAML and write the edited file in one step, so credential values
+   are never copied. Set `mode` to `sim` and `live_trading_confirmed` to
+   false. Set every credential field (`user`, `username`, `password`,
+   `passwd`, `secret`, `token`, `api_key`, `apikey`, `account`,
+   `account_id`, `broker_id`) to the non-secret token `blank`. This engine's
+   loader rejects an empty credential string, so the keys stay and the
+   example's values do not. Point `storage.db_path` at
+   `<evidence>/eagle.sqlite3`.
+3. Start that file with the flags `eagle/__main__.py` reads. `--config` is
+   the YAML path (default `config.yaml`). `--mode` overrides `EAGLE_MODE`
+   and the file. `--mode sim` is the offline feed; a config whose `mode` is
+   `sim`, without `--mode`, connects through `TqSim` instead. The command is
+   `python -m eagle --config <evidence>/sim.config.yaml --mode sim`. Require
+   `--config` in the help text before passing it. Strip `TQ_*` and `TQSDK*`
+   for that process. Do not put secrets on the command line, and do not pass
+   `TqAuth`.
+4. If the example is absent, start sim or backtest with no config file. Prefer
+   a flag the help text documents (`--mode sim`, `--mode backtest`, `--sim`,
+   `--backtest`). If help mentions sim or backtest but no flag, start
+   `python -m eagle` with `EAGLE_MODE=sim` or `EAGLE_MODE=backtest`.
+5. If help does not mention sim or backtest, do not start the process. That
    is a `FAIL`: refusing to guess prevents a live order. It is not `PASS`.
 
-Ready signal for the engine: the process is still running after about 8
-seconds with no `Traceback` in its log, or it exits 0 with no traceback (a
-finished backtest). Record the pid.
+Ready signal for the engine: the process is still running with no `Traceback`
+in its log, or it exits 0 with no traceback (a finished backtest). With no
+temp config, that wait is about 8 seconds. With a temp config, keep the
+process until `ticks` and `trades` both have rows, or until
+`min(90, max(12, ceil(poll_interval_seconds) * 2 + 20))` seconds. The offline
+feed sleeps `market.poll_interval_seconds` before the first quote. Record the
+pid. Drive stops that pid before it counts rows.
 
 Dashboard, only when `eagle/dashboard/` or `eagle/dashboard.py` is in the tree:
 
@@ -134,17 +153,19 @@ Drive with real commands, not a description of them.
 - Config: `cp config.example.yaml config.yaml` only when the example exists,
   then leave the copy untracked. Do not commit it. If the example is absent,
   say `not present on this ref`.
-- Trade history: if `config.yaml` exists, or else if `config.example.yaml`
-  exists, read `storage.db_path` with PyYAML and run `sqlite3` on that path
-  only. A relative path is resolved from the repository root. If that file
-  is not in the checkout, say `not present on this ref` and do not search
-  for a different database. If the config file is present but
-  `storage.db_path` cannot be read, or the path exists and is not a file,
-  or `sqlite3` fails on a file that is there, that is a `FAIL`. If neither
-  config file exists, search the checkout for `*.db` and `*.sqlite3`,
-  including `data/eagle.sqlite3`, and skip `.git`, `.venv`, and
-  `*.egg-info`. No hit is `not present on this ref`. Do not insert rows and
-  do not create a database so the step looks done.
+- Trade history runs only when both `eagle/__main__.py` and
+  `config.example.yaml` are in the tree. The harness uses the sim it just
+  started and `<evidence>/eagle.sqlite3` from the temp config. It stops that
+  engine pid, then opens the file with Python's `sqlite3` (the stdlib, not
+  the `sqlite3` binary) and counts rows in `ticks` and `trades`. The line
+  reports both counts. `PASS` only when both are greater than zero. A missing
+  file, a missing table, or a zero count is a `FAIL`, including the poll
+  interval and why a longer run or different `lce` thresholds would be
+  needed. The harness does not insert rows, does not change thresholds, and
+  does not read `config.example.yaml`'s original `storage.db_path` or any
+  other database in the checkout (including `data/eagle.sqlite3` and
+  dashboard fixtures). If either required file is absent, the step prints
+  `not present on this ref`.
 - Dashboard: when the ready URL exists, open it with headless Chromium via
   Playwright and save a full-page screenshot:
 
@@ -185,7 +206,10 @@ entry whose only purpose is to hide committed proof. Leave the files in
 
 A full run stores `verify.log`, pip logs, `pids`, and, when those steps
 actually run, engine and dashboard logs, `eagle-help.txt`, `dashboard.url`,
-and `dashboard.png`.
+and `dashboard.png`. When the sim config step runs, the directory also keeps
+`sim.config.yaml` (credential fields set to `blank`, example secrets not
+copied), `sim.poll`, `engine.pid`, `engine.log`, and `eagle.sqlite3` plus any
+sqlite wal or shm files the engine left. Cleanup does not delete them.
 
 The report you hand back must quote the script output and must list which
 steps were `not present on this ref`.
