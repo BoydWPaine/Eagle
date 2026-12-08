@@ -13,17 +13,21 @@ import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from eagle.dashboard.data import DEFAULT_CLOSE_TARGET
+
 HYDROXIDE_SYMBOL = "GFEX.lh2605"
 CARBONATE_SYMBOL = "GFEX.lc2605"
 
 # Index into the generated tick series, then event, side, lots, pnl.
+# Shorts are the peaks (LCE above open_high), the long is the trough
+# (LCE below open_low), and closes are the ticks on close_target.
 TRADE_PLAN = (
-    (12, "open", "short_hydroxide", 2, None),
-    (21, "close", "short_hydroxide", 2, 960.0),
-    (30, "open", "long_hydroxide", 2, None),
+    (11, "open", "short_hydroxide", 2, None),
+    (22, "close", "short_hydroxide", 2, 960.0),
+    (33, "open", "long_hydroxide", 2, None),
     (44, "close", "long_hydroxide", 2, 1240.0),
-    (57, "open", "short_hydroxide", 2, None),
-    (67, "close", "short_hydroxide", 2, 480.0),
+    (55, "open", "short_hydroxide", 2, None),
+    (66, "close", "short_hydroxide", 2, 480.0),
 )
 
 _N_TICKS = 72
@@ -163,9 +167,12 @@ def _timestamp(index: int) -> str:
 
 
 def _tick(index: int) -> dict[str, object]:
-    hydroxide = round(73200 + 8 * index + 220 * math.sin(index / 4), 2)
-    carbonate = round(76800 + 6 * index + 180 * math.sin(index / 6 + 0.6), 2)
-    lce = round(130 * math.sin(index / 7) - 30 * math.cos(index / 4), 2)
+    # Shape the two prices so their ratio swings about 0.83 to 0.97.
+    # Stored LCE is that ratio, not a separate series.
+    carbonate = round(77000 + 400 * math.sin(index / 9) + 3 * index, 2)
+    target = DEFAULT_CLOSE_TARGET + 0.07 * math.sin(index / 7)
+    hydroxide = round(target * carbonate, 2)
+    lce = hydroxide / carbonate
     return {
         "ts": _timestamp(index),
         "hydroxide_symbol": HYDROXIDE_SYMBOL,

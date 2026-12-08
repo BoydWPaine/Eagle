@@ -150,9 +150,9 @@ def _layout(config: DashboardConfig, view: dict[str, object]):
             ),
             html.P(
                 "Thresholds "
-                f"open_low {config.open_low:g} · "
-                f"close_target {config.close_target:g} · "
-                f"open_high {config.open_high:g}"
+                f"open_low {config.open_low:.2f} · "
+                f"close_target {config.close_target:.2f} · "
+                f"open_high {config.open_high:.2f}"
                 f" · refresh {config.poll_interval_ms} ms · read-only",
                 style={"margin": "0 0 12px", "color": "#444"},
             ),

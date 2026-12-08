@@ -13,7 +13,7 @@ def _frames() -> tuple[pd.DataFrame, pd.DataFrame]:
             "ts": ["2026-03-02T09:00:00", "2026-03-02T10:00:00", "2026-03-02T11:00:00"],
             "hydroxide_price": [73000.0, 73100.0, 73200.0],
             "carbonate_price": [76000.0, 76100.0, 75900.0],
-            "lce": [-100.0, 20.0, 130.0],
+            "lce": [0.84, 0.90, 0.96],
         }
     )
     trades = pd.DataFrame(
@@ -33,7 +33,7 @@ def _frames() -> tuple[pd.DataFrame, pd.DataFrame]:
             ],
             "hydroxide_price": [73000.0, 73100.0, 73200.0, 73200.0],
             "carbonate_price": [76000.0, 76100.0, 75900.0, 75900.0],
-            "lce": [-100.0, 20.0, 130.0, 130.0],
+            "lce": [0.84, 0.90, 0.96, 0.96],
         }
     )
     return ticks, trades
@@ -48,7 +48,9 @@ def test_trade_markers_on_each_chart() -> None:
     expected = {
         "hydroxide_price": hydroxide_figure(ticks, trades),
         "carbonate_price": carbonate_figure(ticks, trades),
-        "lce": lce_figure(ticks, trades, open_low=-80, close_target=0, open_high=80),
+        "lce": lce_figure(
+            ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95
+        ),
     }
     for column, fig in expected.items():
         markers = _markers(fig)
@@ -71,13 +73,13 @@ def test_lce_threshold_lines_only_on_lce_chart() -> None:
     ticks, trades = _frames()
     hydroxide = hydroxide_figure(ticks, trades)
     carbonate = carbonate_figure(ticks, trades)
-    lce = lce_figure(ticks, trades, open_low=-80, close_target=0, open_high=80)
+    lce = lce_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95)
 
     assert list(hydroxide.layout.shapes or []) == []
     assert list(carbonate.layout.shapes or []) == []
 
     ys = sorted(float(shape.y0) for shape in lce.layout.shapes)
-    assert ys == [-80.0, 0.0, 80.0]
+    assert ys == [0.85, 0.90, 0.95]
     text = " ".join(annotation.text or "" for annotation in lce.layout.annotations)
     assert "open_low" in text
     assert "close_target" in text
@@ -89,6 +91,6 @@ def test_empty_frames_still_draw_thresholds() -> None:
     trades = pd.DataFrame(
         columns=["ts", "event", "side", "hydroxide_price", "carbonate_price", "lce"]
     )
-    fig = lce_figure(ticks, trades, open_low=-80, close_target=0, open_high=80)
+    fig = lce_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95)
     assert _markers(fig) == {}
-    assert sorted(float(shape.y0) for shape in fig.layout.shapes) == [-80.0, 0.0, 80.0]
+    assert sorted(float(shape.y0) for shape in fig.layout.shapes) == [0.85, 0.90, 0.95]

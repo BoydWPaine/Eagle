@@ -4,9 +4,9 @@ storage:
   db_path: seed.db
 
 lce:
-  open_low: -80
-  close_target: 0
-  open_high: 80
+  open_low: 0.85
+  close_target: 0.90
+  open_high: 0.95
 
 dashboard:
   poll_interval_seconds: 2

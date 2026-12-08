@@ -9,6 +9,9 @@ from pathlib import Path
 import pytest
 
 from eagle.dashboard.data import (
+    DEFAULT_CLOSE_TARGET,
+    DEFAULT_OPEN_HIGH,
+    DEFAULT_OPEN_LOW,
     TRADE_COLUMNS,
     connect_readonly,
     load_config,
@@ -282,9 +285,9 @@ def test_load_config_keys_and_relative_db(tmp_path: Path) -> None:
 storage:
   db_path: data/eagle.db
 lce:
-  open_low: -80
-  close_target: 0
-  open_high: 80
+  open_low: 0.84
+  close_target: 0.91
+  open_high: 0.96
 dashboard:
   poll_interval_seconds: 1.5
 """,
@@ -292,9 +295,9 @@ dashboard:
     )
     loaded = load_config(config)
     assert loaded.db_path == db.resolve()
-    assert loaded.open_low == -80
-    assert loaded.close_target == 0
-    assert loaded.open_high == 80
+    assert loaded.open_low == 0.84
+    assert loaded.close_target == 0.91
+    assert loaded.open_high == 0.96
     assert loaded.poll_interval_ms == 1500
 
     absolute = tmp_path / "abs.yaml"
@@ -318,9 +321,9 @@ def test_load_config_rejects_bad_values(tmp_path: Path) -> None:
 storage:
   db_path: eagle.db
 lce:
-  open_low: 10
-  close_target: 0
-  open_high: 20
+  open_low: 0.95
+  close_target: 0.90
+  open_high: 0.96
 dashboard:
   poll_interval_seconds: 2
 """,
@@ -334,9 +337,9 @@ dashboard:
 storage:
   db_path: eagle.db
 lce:
-  open_low: -10
-  close_target: 0
-  open_high: 10
+  open_low: 0.85
+  close_target: 0.90
+  open_high: 0.95
 dashboard:
   poll_interval_seconds: 0
 """,
@@ -344,6 +347,60 @@ dashboard:
     )
     with pytest.raises(ValueError, match="poll_interval"):
         load_config(config)
+
+
+def test_missing_lce_thresholds_use_defaults(tmp_path: Path) -> None:
+    db = tmp_path / "eagle.db"
+    db.write_bytes(b"")
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        """\
+storage:
+  db_path: eagle.db
+dashboard:
+  poll_interval_seconds: 2
+""",
+        encoding="utf-8",
+    )
+    loaded = load_config(config)
+    assert loaded.open_low == DEFAULT_OPEN_LOW == 0.85
+    assert loaded.close_target == DEFAULT_CLOSE_TARGET == 0.90
+    assert loaded.open_high == DEFAULT_OPEN_HIGH == 0.95
+
+    config.write_text(
+        """\
+storage:
+  db_path: eagle.db
+lce:
+  close_target: 0.91
+dashboard:
+  poll_interval_seconds: 2
+""",
+        encoding="utf-8",
+    )
+    partial = load_config(config)
+    assert partial.open_low == DEFAULT_OPEN_LOW
+    assert partial.close_target == 0.91
+    assert partial.open_high == DEFAULT_OPEN_HIGH
+
+
+def test_seed_lce_is_price_ratio_and_closes_near_target() -> None:
+    loaded = load_config(FIXTURE_CONFIG)
+    ticks = load_ticks(loaded.db_path)
+    trades = load_trades(loaded.db_path)
+    for row in ticks.itertuples(index=False):
+        assert row.lce == row.hydroxide_price / row.carbonate_price
+    for row in trades.itertuples(index=False):
+        assert row.lce == row.hydroxide_price / row.carbonate_price
+    closes = trades[trades["event"] == "close"]
+    assert not closes.empty
+    assert (closes["lce"] - loaded.close_target).abs().max() <= 0.002
+    longs = trades[(trades["event"] == "open") & (trades["side"] == "long_hydroxide")]
+    shorts = trades[(trades["event"] == "open") & (trades["side"] == "short_hydroxide")]
+    assert not longs.empty
+    assert not shorts.empty
+    assert longs["lce"].max() <= loaded.open_low
+    assert shorts["lce"].min() >= loaded.open_high
 
 
 def test_committed_fixture_matches_seed(tmp_path: Path) -> None:

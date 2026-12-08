@@ -25,9 +25,9 @@ The dashboard reads these keys and no others. `storage.db_path` is the engine's 
 | Key | Meaning |
 | --- | --- |
 | `storage.db_path` | SQLite file. Opened with a `file:...?mode=ro` URI. |
-| `lce.open_low` | LCE chart line. Must sit below `close_target`. |
-| `lce.close_target` | LCE chart line. |
-| `lce.open_high` | LCE chart line. Must sit above `close_target`. |
+| `lce.open_low` | LCE chart line. Must sit below `close_target`. Default `0.85` when omitted. |
+| `lce.close_target` | LCE chart line. Default `0.90` when omitted. |
+| `lce.open_high` | LCE chart line. Must sit above `close_target`. Default `0.95` when omitted. |
 | `dashboard.poll_interval_seconds` | Positive refresh interval. The page converts it to milliseconds. |
 
 Example:
@@ -36,9 +36,9 @@ Example:
 storage:
   db_path: data/eagle.db
 lce:
-  open_low: -80
-  close_target: 0
-  open_high: 80
+  open_low: 0.85
+  close_target: 0.90
+  open_high: 0.95
 dashboard:
   poll_interval_seconds: 2
 ```
@@ -53,7 +53,7 @@ python -m eagle.dashboard.seed --force
 
 `--db` writes somewhere else. Without `--force`, the command refuses to replace an existing file. `seed_database()` in `eagle.dashboard.seed` is the same writer for tests.
 
-The seed is deterministic. Trade prices are copied from the tick at that timestamp, so chart markers sit on the series. It includes an open long hydroxide (green triangle-up), open short hydroxide (red triangle-down), and closes (black X).
+The seed is deterministic. Each tick stores `lce` as `hydroxide_price / carbonate_price`, and the ratio runs from about 0.83 to 0.97. Trade prices are copied from the tick at that timestamp, so chart markers sit on the series. Short hydroxide opens are at or above `open_high` (0.95), the long hydroxide open is at or below `open_low` (0.85), and closes are within 0.002 of `close_target` (0.90). Markers are a green triangle-up for open long hydroxide, a red triangle-down for open short hydroxide, and a black X for close.
 
 ## What the page shows
 

@@ -86,7 +86,7 @@ def _price_figure(
             line_dash="dash",
             line_color=line_color,
             line_width=1.5,
-            annotation_text=f"{label} {value:g}",
+            annotation_text=f"{label} {value:.2f}",
             annotation_position=position,
             annotation_font_size=11,
             annotation_font_color=line_color,

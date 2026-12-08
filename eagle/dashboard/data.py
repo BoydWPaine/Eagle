@@ -6,9 +6,9 @@ Relative ``storage.db_path`` values resolve against the config file's directory.
 Config keys this module reads:
 
 * ``storage.db_path``
-* ``lce.open_low``
-* ``lce.close_target``
-* ``lce.open_high``
+* ``lce.open_low`` (default 0.85)
+* ``lce.close_target`` (default 0.90)
+* ``lce.open_high`` (default 0.95)
 * ``dashboard.poll_interval_seconds``
 """
 
@@ -48,6 +48,11 @@ TRADE_COLUMNS = (
 TRADE_SIDES = ("long_hydroxide", "short_hydroxide")
 TRADE_EVENTS = ("open", "close")
 
+# Used when config.yaml omits the lce threshold keys.
+DEFAULT_OPEN_LOW = 0.85
+DEFAULT_CLOSE_TARGET = 0.90
+DEFAULT_OPEN_HIGH = 0.95
+
 _TABLES = {"ticks": TICK_COLUMNS, "trades": TRADE_COLUMNS}
 
 
@@ -71,24 +76,23 @@ def load_config(path: str | Path) -> DashboardConfig:
 
     try:
         storage = raw["storage"]
-        lce = raw["lce"]
         dashboard = raw["dashboard"]
         db_value = storage["db_path"]
-        open_low_raw = lce["open_low"]
-        close_target_raw = lce["close_target"]
-        open_high_raw = lce["open_high"]
         poll_raw = dashboard["poll_interval_seconds"]
     except (KeyError, TypeError) as exc:
         raise ValueError(
-            "config is missing a dashboard key; expected storage.db_path, "
-            "lce.open_low, lce.close_target, lce.open_high, "
+            "config is missing a dashboard key; expected storage.db_path "
             "and dashboard.poll_interval_seconds"
         ) from exc
 
+    lce = raw.get("lce") or {}
+    if not isinstance(lce, dict):
+        raise TypeError("lce must be a mapping")
+
     try:
-        open_low = float(open_low_raw)
-        close_target = float(close_target_raw)
-        open_high = float(open_high_raw)
+        open_low = _threshold(lce, "open_low", DEFAULT_OPEN_LOW)
+        close_target = _threshold(lce, "close_target", DEFAULT_CLOSE_TARGET)
+        open_high = _threshold(lce, "open_high", DEFAULT_OPEN_HIGH)
         poll_seconds = float(poll_raw)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("lce thresholds and poll interval must be numbers") from exc
@@ -117,6 +121,12 @@ def load_config(path: str | Path) -> DashboardConfig:
         open_high=open_high,
         poll_interval_ms=round(poll_seconds * 1000),
     )
+
+
+def _threshold(lce: dict[str, object], key: str, default: float) -> float:
+    if key not in lce:
+        return default
+    return float(lce[key])
 
 
 def connect_readonly(db_path: str | Path) -> sqlite3.Connection:
