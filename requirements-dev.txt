@@ -1,0 +1,5 @@
+# Runtime plus dev tools. Mirrors [project].dependencies and
+# [project.optional-dependencies].dev in pyproject.toml.
+-r requirements.txt
+ruff
+pytest

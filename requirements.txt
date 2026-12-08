@@ -1,0 +1,7 @@
+# Runtime dependencies. Mirrors [project].dependencies in pyproject.toml.
+dash
+plotly
+pandas
+pyyaml
+tqsdk
+pydantic>=2

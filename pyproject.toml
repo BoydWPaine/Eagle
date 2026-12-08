@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eagle"
+version = "0.1.0"
+description = "GFEX lithium hydroxide vs lithium carbonate LCE-ratio arbitrage"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Boyd Paine"}]
+dependencies = [
+  "dash",
+  "plotly",
+  "pandas",
+  "pyyaml",
+  "tqsdk",
+  "pydantic>=2",
+]
+
+[project.optional-dependencies]
+dev = [
+  "ruff",
+  "pytest",
+]
+
+# Picks up eagle/ when the backend lane adds it. An empty match still installs
+# the declared dependencies, which is what this scaffold ref needs.
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["eagle*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["tests"]
+extend-exclude = ["*.egg-info"]
+
+[tool.ruff.lint]
+select = [
+  "E",  # pycodestyle errors
+  "F",  # pyflakes
+  "I",  # isort
+  "UP", # pyupgrade
+  "B",  # flake8-bugbear
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["eagle"]
