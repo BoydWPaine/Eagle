@@ -116,9 +116,7 @@ def build_view(
         )
         status = _status(ticks, filtered)
     except (OSError, sqlite3.Error, ValueError) as exc:
-        ticks = pd.DataFrame(
-            columns=["ts", "hydroxide_price", "carbonate_price", "lce"]
-        )
+        ticks = pd.DataFrame(columns=["ts", "hydroxide_price", "carbonate_price", "lce"])
         trades = pd.DataFrame(
             columns=["ts", "event", "side", "hydroxide_price", "carbonate_price", "lce"]
         )
@@ -156,18 +154,12 @@ def _layout(config: DashboardConfig, view: dict[str, object]):
                 f" · refresh {config.poll_interval_ms} ms · read-only",
                 style={"margin": "0 0 12px", "color": "#444"},
             ),
-            html.Div(
-                id="status", children=view["status"], style={"margin": "0 0 12px"}
-            ),
+            html.Div(id="status", children=view["status"], style={"margin": "0 0 12px"}),
             dcc.Interval(id="refresh-interval", interval=config.poll_interval_ms),
             html.Div(
                 [
-                    _chart_card(
-                        "Lithium hydroxide", "hydroxide-chart", view["hydroxide"]
-                    ),
-                    _chart_card(
-                        "Lithium carbonate", "carbonate-chart", view["carbonate"]
-                    ),
+                    _chart_card("Lithium hydroxide", "hydroxide-chart", view["hydroxide"]),
+                    _chart_card("Lithium carbonate", "carbonate-chart", view["carbonate"]),
                 ],
                 className="price-charts",
             ),

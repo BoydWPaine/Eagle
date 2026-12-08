@@ -4,13 +4,14 @@ Real-time view of GFEX lithium hydroxide, lithium carbonate, and the LCE spread.
 
 ## Run
 
-From the repository root, with the dashboard's packages installed (Dash, Plotly, pandas, PyYAML):
+From the repository root, with the project installed (`pip install -e ".[dev]"`, which includes Dash, Plotly, pandas, and PyYAML):
 
 ```bash
+python -m eagle.dashboard
 python -m eagle.dashboard --config config.yaml
 ```
 
-The demo fixture does not need the engine:
+With no `--config`, the process reads `./config.yaml`. If that file is not there yet, it uses `eagle/dashboard/fixtures/example.config.yaml` and the committed seed database, so the page still renders without the engine. An explicit `--config` must point at a file that exists. The same demo config can be passed directly:
 
 ```bash
 python -m eagle.dashboard --config eagle/dashboard/fixtures/example.config.yaml

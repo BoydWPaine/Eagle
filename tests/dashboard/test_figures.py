@@ -48,9 +48,7 @@ def test_trade_markers_on_each_chart() -> None:
     expected = {
         "hydroxide_price": hydroxide_figure(ticks, trades),
         "carbonate_price": carbonate_figure(ticks, trades),
-        "lce": lce_figure(
-            ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95
-        ),
+        "lce": lce_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95),
     }
     for column, fig in expected.items():
         markers = _markers(fig)

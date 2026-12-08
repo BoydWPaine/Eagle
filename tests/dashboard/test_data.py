@@ -23,11 +23,7 @@ from eagle.dashboard.data import (
 from eagle.dashboard.seed import DEFAULT_DB, create_schema, seed_database
 
 FIXTURE_CONFIG = (
-    Path(__file__).resolve().parents[2]
-    / "eagle"
-    / "dashboard"
-    / "fixtures"
-    / "example.config.yaml"
+    Path(__file__).resolve().parents[2] / "eagle" / "dashboard" / "fixtures" / "example.config.yaml"
 )
 
 
@@ -200,9 +196,7 @@ def test_csv_export_matches_filter(tmp_path: Path) -> None:
     assert records[0]["event"] == "open"
 
 
-def test_readonly_uri_and_rejected_write(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_readonly_uri_and_rejected_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db = seed_database(tmp_path / "seed db.db")
     seen: dict[str, object] = {}
     real_connect = sqlite3.connect
@@ -241,9 +235,7 @@ def test_empty_database(tmp_path: Path) -> None:
     no_tables = tmp_path / "empty.db"
     sqlite3.connect(no_tables).close()
     ticks = load_ticks(no_tables)
-    trades = load_trades(
-        no_tables, start="2026-03-02", side="long_hydroxide", event="open"
-    )
+    trades = load_trades(no_tables, start="2026-03-02", side="long_hydroxide", event="open")
     assert ticks.empty
     assert trades.empty
     assert list(ticks.columns) == [
@@ -302,9 +294,7 @@ dashboard:
 
     absolute = tmp_path / "abs.yaml"
     absolute.write_text(
-        config.read_text(encoding="utf-8").replace(
-            "data/eagle.db", db.resolve().as_posix()
-        ),
+        config.read_text(encoding="utf-8").replace("data/eagle.db", db.resolve().as_posix()),
         encoding="utf-8",
     )
     assert load_config(absolute).db_path == db.resolve()
@@ -408,20 +398,13 @@ def test_committed_fixture_matches_seed(tmp_path: Path) -> None:
     assert loaded.db_path == DEFAULT_DB.resolve()
     assert loaded.poll_interval_ms == 2000
     fresh = seed_database(tmp_path / "fresh.db")
-    assert trades_to_records(load_trades(fresh)) == trades_to_records(
-        load_trades(loaded.db_path)
-    )
-    assert load_ticks(fresh).to_dict("records") == load_ticks(loaded.db_path).to_dict(
-        "records"
-    )
+    assert trades_to_records(load_trades(fresh)) == trades_to_records(load_trades(loaded.db_path))
+    assert load_ticks(fresh).to_dict("records") == load_ticks(loaded.db_path).to_dict("records")
 
     conn = connect_readonly(loaded.db_path)
     try:
         names = {
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            )
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
         order_count = conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
         fill_count = conn.execute("SELECT COUNT(*) FROM fills").fetchone()[0]
@@ -432,15 +415,11 @@ def test_committed_fixture_matches_seed(tmp_path: Path) -> None:
     assert fill_count == 12
 
     lce = load_ticks(loaded.db_path)["lce"]
-    assert (
-        lce.min() < loaded.open_low < loaded.close_target < loaded.open_high < lce.max()
-    )
+    assert lce.min() < loaded.open_low < loaded.close_target < loaded.open_high < lce.max()
 
 
 def test_data_layer_does_not_import_dash() -> None:
-    source_path = (
-        Path(__file__).resolve().parents[2] / "eagle" / "dashboard" / "data.py"
-    )
+    source_path = Path(__file__).resolve().parents[2] / "eagle" / "dashboard" / "data.py"
     source = source_path.read_text(encoding="utf-8")
     tree = ast.parse(source)
     imported: set[str] = set()

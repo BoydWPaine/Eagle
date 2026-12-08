@@ -210,9 +210,7 @@ def _orders_and_fills(
     fills: list[tuple[object, ...]] = []
     next_id = 1
     for trade in trades:
-        buy_hydroxide = (trade["side"] == "long_hydroxide") == (
-            trade["event"] == "open"
-        )
+        buy_hydroxide = (trade["side"] == "long_hydroxide") == (trade["event"] == "open")
         offset = "OPEN" if trade["event"] == "open" else "CLOSE"
         legs = (
             (

@@ -97,16 +97,10 @@ def load_config(path: str | Path) -> DashboardConfig:
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("lce thresholds and poll interval must be numbers") from exc
 
-    if not (
-        math.isfinite(open_low)
-        and math.isfinite(close_target)
-        and math.isfinite(open_high)
-    ):
+    if not (math.isfinite(open_low) and math.isfinite(close_target) and math.isfinite(open_high)):
         raise ValueError("lce thresholds must be finite numbers")
     if not open_low < close_target < open_high:
-        raise ValueError(
-            "lce thresholds must satisfy open_low < close_target < open_high"
-        )
+        raise ValueError("lce thresholds must satisfy open_low < close_target < open_high")
     if not math.isfinite(poll_seconds) or poll_seconds <= 0:
         raise ValueError("dashboard.poll_interval_seconds must be a positive number")
 
