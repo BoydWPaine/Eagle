@@ -32,8 +32,8 @@ What the harness does:
 
 - Checks that git does not track `config.yaml` or `.env`. A tracked secret file is a failure.
 - Checks that `config.example.yaml` is not matched by `.gitignore`.
-- If the template is missing, prints `not present on this ref` for config loading. It does not write a stand-in template.
-- If the template exists, parses it with PyYAML and prints top-level keys only. Values are never printed, because a careless example can still contain a password.
+- If the template is missing, prints `not present on this ref` for every step that opens `config.example.yaml` (the YAML parse and the config-loading check). It does not write a stand-in template.
+- If the template exists, parses it with PyYAML and prints top-level keys only. Values are never printed, because a careless example can still contain a password. A file that is present and does not parse is a failure.
 - Does not copy `config.yaml` into the evidence directory.
 
 ## Gotchas
