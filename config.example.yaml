@@ -1,0 +1,48 @@
+# Eagle example configuration.
+# Copy to config.yaml and replace the placeholders locally.
+# Never commit config.yaml or real account passwords.
+# The engine and the dashboard read this same file.
+
+tqsdk:
+  user: "YOUR_TQSDK_USER"
+  password: "YOUR_TQSDK_PASSWORD"
+
+broker:
+  # TqSdk broker_id is the futures-company name, for example "H海通期货".
+  # TqSim does not use this block. It is still required so a later live
+  # switch has a complete file.
+  broker_id: "YOUR_BROKER_ID"
+  account_id: "YOUR_BROKER_ACCOUNT"
+  password: "YOUR_BROKER_PASSWORD"
+
+# sim always uses TqSim. live sends real orders only when
+# live_trading_confirmed is true and startup input is exactly YES.
+mode: sim
+live_trading_confirmed: false
+
+contracts:
+  # GFEX lithium hydroxide, product code LI. Main contract in TqSdk.
+  # A listed month such as GFEX.li2706 is also valid. See docs/backend.md.
+  hydroxide_symbol: "KQ.m@GFEX.li"
+  # GFEX lithium carbonate, product code LC. Main contract in TqSdk.
+  carbonate_symbol: "KQ.m@GFEX.lc"
+
+lots: 2
+# limit sends last price. market sends a TqSdk market order (no limit price).
+order_type: limit
+
+market:
+  poll_interval_seconds: 5
+
+lce:
+  open_low: 0.85
+  close_target: 0.90
+  open_high: 0.95
+  close_tolerance: 0.002
+
+storage:
+  db_path: "eagle.sqlite3"
+
+# Read by the dashboard. The engine ignores this section.
+dashboard:
+  poll_interval_seconds: 5
