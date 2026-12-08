@@ -206,9 +206,7 @@ class Storage:
         for row in self.conn.execute(query):
             if row["event"] == OPEN:
                 if found is not None:
-                    raise StorageError(
-                        "trade log opens a second position before closing"
-                    )
+                    raise StorageError("trade log opens a second position before closing")
                 found = StoredPosition(
                     side=row["side"],
                     lots=int(row["lots"]),

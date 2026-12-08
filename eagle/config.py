@@ -56,6 +56,29 @@ class Config:
         )
 
 
+def offline_config() -> Config:
+    """Defaults for `--mode sim` or `--mode backtest` when no config file exists.
+
+    The credentials are unused. Those modes do not call TqAuth.
+    """
+    return Config(
+        tqsdk=TqAuthConfig(user="offline", password="offline"),
+        broker=BrokerConfig(broker_id="offline", account_id="offline", password="offline"),
+        mode="sim",
+        live_trading_confirmed=False,
+        hydroxide_symbol="KQ.m@GFEX.li",
+        carbonate_symbol="KQ.m@GFEX.lc",
+        poll_interval_seconds=5,
+        lots=2,
+        open_low=0.85,
+        open_high=0.95,
+        close_target=0.90,
+        close_tolerance=0.002,
+        order_type="limit",
+        db_path="data/eagle.sqlite3",
+    )
+
+
 def load_config(path: str | Path) -> Config:
     """Load YAML from `path` and fail with ConfigError on the first problem."""
     file_path = Path(path)
@@ -64,9 +87,7 @@ def load_config(path: str | Path) -> Config:
     try:
         import yaml
     except ImportError as exc:
-        raise ConfigError(
-            "PyYAML is required to read config files. Install PyYAML."
-        ) from exc
+        raise ConfigError("PyYAML is required to read config files. Install PyYAML.") from exc
     try:
         loaded = yaml.safe_load(file_path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
@@ -130,9 +151,7 @@ def load_config(path: str | Path) -> Config:
         {"open_low", "open_high", "close_target", "close_tolerance"},
     )
     open_low = _number(_optional(lce, "open_low", 0.85, "lce.open_low"), "lce.open_low")
-    open_high = _number(
-        _optional(lce, "open_high", 0.95, "lce.open_high"), "lce.open_high"
-    )
+    open_high = _number(_optional(lce, "open_high", 0.95, "lce.open_high"), "lce.open_high")
     close_target = _number(
         _optional(lce, "close_target", 0.90, "lce.close_target"), "lce.close_target"
     )
@@ -190,9 +209,7 @@ def _broker(value: object) -> BrokerConfig:
     data = _require_mapping(value, "broker", {"broker_id", "account_id", "password"})
     return BrokerConfig(
         broker_id=_text(_require_key(data, "broker_id", "broker"), "broker.broker_id"),
-        account_id=_text(
-            _require_key(data, "account_id", "broker"), "broker.account_id"
-        ),
+        account_id=_text(_require_key(data, "account_id", "broker"), "broker.account_id"),
         password=_text(_require_key(data, "password", "broker"), "broker.password"),
     )
 
@@ -222,9 +239,7 @@ def _require_mapping(value: object, path: str, allowed: set[str]) -> dict[str, o
     return value
 
 
-def _section(
-    mapping: dict[str, object], name: str, allowed: set[str]
-) -> dict[str, object]:
+def _section(mapping: dict[str, object], name: str, allowed: set[str]) -> dict[str, object]:
     if name not in mapping:
         return {}
     value = mapping[name]
@@ -244,9 +259,7 @@ def _require_key(mapping: dict[str, object], key: str, parent: str) -> object:
     return value
 
 
-def _optional(
-    mapping: dict[str, object], key: str, default: object, path: str
-) -> object:
+def _optional(mapping: dict[str, object], key: str, default: object, path: str) -> object:
     if key not in mapping:
         return default
     value = mapping[key]

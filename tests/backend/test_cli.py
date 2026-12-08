@@ -3,9 +3,66 @@
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
 from eagle.__main__ import main, parse_args
 from eagle.config import load_config
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_help_documents_offline_sim_and_backtest():
+    import subprocess
+    import sys
+
+    completed = subprocess.run(
+        [sys.executable, "-m", "eagle", "--help"],
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+    )
+    text = completed.stdout + completed.stderr
+    assert completed.returncode == 0
+    assert "--mode" in text
+    assert "sim" in text
+    assert "backtest" in text
+
+
+def test_backtest_flag_writes_rows_without_connecting(tmp_path, monkeypatch):
+    path = _write(tmp_path, "sim", False)
+    called = {"connect": False}
+
+    def fake_connect(config, backend):
+        called["connect"] = True
+        raise AssertionError("offline backtest must not connect")
+
+    monkeypatch.setattr("eagle.__main__.connect", fake_connect)
+    output = io.StringIO()
+    code = main(["--config", str(path), "--mode", "backtest"], stdout=output)
+    assert code == 0
+    assert called["connect"] is False
+    assert "no TqAuth" in output.getvalue()
+    db = tmp_path / "eagle.sqlite3"
+    assert db.is_file()
+
+
+def test_missing_config_sim_uses_builtin_defaults(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_offline(config, mode, max_polls=None):
+        seen["mode"] = mode
+        seen["symbol"] = config.hydroxide_symbol
+
+    monkeypatch.setattr("eagle.__main__.run_offline_session", fake_offline)
+    output = io.StringIO()
+    code = main(
+        ["--mode", "sim", "--config", str(tmp_path / "missing.yaml")],
+        stdout=output,
+    )
+    assert code == 0
+    assert seen == {"mode": "sim", "symbol": "KQ.m@GFEX.li"}
+    assert "built-in defaults" in output.getvalue()
 
 
 def test_default_config_path():

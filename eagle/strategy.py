@@ -104,9 +104,7 @@ def decide(
     return Decision(HOLD, None)
 
 
-def leg_instructions(
-    action: str, side: str, lots: int
-) -> tuple[LegInstruction, LegInstruction]:
+def leg_instructions(action: str, side: str, lots: int) -> tuple[LegInstruction, LegInstruction]:
     """Build the two equal-size leg orders for an open or a close."""
     if isinstance(lots, bool) or not isinstance(lots, int) or lots < 1:
         raise ValueError("lots must be a positive integer")
@@ -148,13 +146,9 @@ def trade_pnl(
     if isinstance(lots, bool) or not isinstance(lots, int) or lots < 1:
         raise ValueError("lots must be a positive integer")
     if side == LONG_HYDROXIDE:
-        per_lot = (exit_hydroxide - entry_hydroxide) + (
-            entry_carbonate - exit_carbonate
-        )
+        per_lot = (exit_hydroxide - entry_hydroxide) + (entry_carbonate - exit_carbonate)
     elif side == SHORT_HYDROXIDE:
-        per_lot = (entry_hydroxide - exit_hydroxide) + (
-            exit_carbonate - entry_carbonate
-        )
+        per_lot = (entry_hydroxide - exit_hydroxide) + (exit_carbonate - entry_carbonate)
     else:
         raise ValueError(f"cannot price side {side}")
     return per_lot * lots

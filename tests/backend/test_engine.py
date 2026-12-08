@@ -63,10 +63,7 @@ def test_open_hold_and_close_round_trip(tmp_path):
         ]
         assert trades[0]["lots"] == trades[1]["lots"] == 2
         orders = storage.rows("orders")
-        assert [
-            (row["leg"], row["direction"], row["offset"], row["symbol"])
-            for row in orders
-        ] == [
+        assert [(row["leg"], row["direction"], row["offset"], row["symbol"]) for row in orders] == [
             ("hydroxide", "BUY", "OPEN", "GFEX.li2706"),
             ("carbonate", "SELL", "OPEN", "GFEX.lc2609"),
             ("hydroxide", "SELL", "CLOSE", "GFEX.li2706"),

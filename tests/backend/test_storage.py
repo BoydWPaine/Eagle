@@ -82,12 +82,8 @@ def test_round_trip_and_reopen(tmp_path):
         ts, "hydroxide", "GFEX.li2706", "BUY", "OPEN", 2, 80000, "filled"
     )
     fill_id = storage.insert_fill(order_id, ts, "GFEX.li2706", 80000, 2)
-    open_id = storage.insert_trade(
-        ts, "open", "long_hydroxide", 2, 80000, 100000, 0.8, None
-    )
-    close_id = storage.insert_trade(
-        ts, "close", "long_hydroxide", 2, 90000, 100000, 0.9, 20000
-    )
+    open_id = storage.insert_trade(ts, "open", "long_hydroxide", 2, 80000, 100000, 0.8, None)
+    close_id = storage.insert_trade(ts, "close", "long_hydroxide", 2, 90000, 100000, 0.9, 20000)
     storage.commit()
     storage.close()
 

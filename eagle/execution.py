@@ -79,9 +79,7 @@ def read_live_confirmation(stdin: object, stdout: object) -> bool:
     if not _isatty(stdin):
         stdout.write("stdin is not a terminal, so live trading is refused.\n")
         return False
-    stdout.write(
-        "Type YES to send real orders. Anything else keeps the engine on TqSim: "
-    )
+    stdout.write("Type YES to send real orders. Anything else keeps the engine on TqSim: ")
     _flush(stdout)
     line = stdin.readline()
     return isinstance(line, str) and line.strip() == LIVE_CONFIRM_TOKEN
@@ -141,9 +139,7 @@ class TqExecutor:
         orders = [order for _, order, _ in pending if order is not None]
         if orders:
             self._wait_until_done(orders)
-        return [
-            self._report(request, order, error) for request, order, error in pending
-        ]
+        return [self._report(request, order, error) for request, order, error in pending]
 
     def _wait_until_done(self, orders: list[object]) -> None:
         deadline = time.time() + self.order_wait_s
@@ -153,9 +149,7 @@ class TqExecutor:
                 try:
                     self.api.cancel_order(order)
                 except Exception:
-                    logger.exception(
-                        "failed to cancel %s", getattr(order, "order_id", "")
-                    )
+                    logger.exception("failed to cancel %s", getattr(order, "order_id", ""))
         self._wait(orders, time.time() + 5)
 
     def _wait(self, orders: list[object], deadline: float) -> None:
@@ -205,9 +199,7 @@ class TqExecutor:
         try:
             records = getattr(order, "trade_records", None)
         except Exception:
-            logger.exception(
-                "failed to read trade records for %s", getattr(order, "order_id", "")
-            )
+            logger.exception("failed to read trade records for %s", getattr(order, "order_id", ""))
             records = None
         if isinstance(records, Mapping) and records:
             return list(records.values())
@@ -219,11 +211,7 @@ class TqExecutor:
         order_id = getattr(order, "order_id", None)
         if not isinstance(trades, Mapping) or not order_id:
             return []
-        return [
-            trade
-            for trade in trades.values()
-            if getattr(trade, "order_id", None) == order_id
-        ]
+        return [trade for trade in trades.values() if getattr(trade, "order_id", None) == order_id]
 
 
 def _fills_from_trades(trades: list[object]) -> list[FillReport]:

@@ -17,9 +17,7 @@ def test_main_contract_resolves_to_the_underlying_month():
 
 
 def test_quote_snapshot_drops_nan_quotes():
-    quote = quote_snapshot(
-        "KQ.m@GFEX.li", float("nan"), float("nan"), 80100, "GFEX.li2706"
-    )
+    quote = quote_snapshot("KQ.m@GFEX.li", float("nan"), float("nan"), 80100, "GFEX.li2706")
     assert quote.tradable_symbol == "GFEX.li2706"
     assert quote.last_price != quote.last_price
     assert quote.bid_price is None

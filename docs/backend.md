@@ -4,25 +4,21 @@ Eagle is a Python 3.11 process that polls GFEX lithium hydroxide and lithium
 carbonate on TqSdk, stores the price ratio, and keeps at most one spread.
 
 ```bash
+python -m pip install -e ".[dev]"
 cp config.example.yaml config.yaml
 # edit config.yaml locally; do not commit it
-PYTHONPATH=. python -m eagle --config config.yaml
+python -m eagle --config config.yaml
 ```
 
-`PYTHONPATH=.` is only needed until the package is installed. The default
-config path is `config.yaml`. `--config` overrides it.
+`--config` defaults to `config.yaml`.
 
-Dependencies this slice needs, and does not add to `pyproject.toml`:
+`--mode sim` and `--mode backtest` run an offline feed with no `TqAuth` and
+no broker login. `sim` keeps polling. `backtest` replays one open/hold/close
+cycle and exits. `EAGLE_MODE` sets the same mode when `--mode` is omitted.
+`python -m eagle --config config.yaml` with `mode: sim` in the file still
+opens TqSim through TqSdk. `--mode live` uses the live guard below.
 
-- `PyYAML` to read the config
-- `tqsdk` (3.3.0 or newer; that is the release that added GFEX) to connect,
-  quote, and order
-- `pytest` to run `tests/backend`
-
-```bash
-python -m pip install "PyYAML" "tqsdk>=3.3.0" pytest
-PYTHONPATH=. python -m pytest tests/backend
-```
+Dependencies (`PyYAML`, `tqsdk`, `pytest`, `ruff`) come from `pyproject.toml`.
 
 ## Contracts
 
