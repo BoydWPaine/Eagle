@@ -1,0 +1,85 @@
+# Eagle dashboard
+
+Real-time view of GFEX lithium hydroxide, lithium carbonate, and the LCE spread. The process only reads the engine SQLite database.
+
+## Run
+
+From the repository root, with the project installed (`pip install -e ".[dev]"`, which includes Dash, Plotly, pandas, and PyYAML):
+
+```bash
+python -m eagle.dashboard
+python -m eagle.dashboard --config config.yaml
+```
+
+With no `--config`, the process reads `./config.yaml`. If that file is not there yet, it uses `eagle/dashboard/fixtures/example.config.yaml` and the committed seed database, so the page still renders without the engine. An explicit `--config` must point at a file that exists. The same demo config can be passed directly:
+
+```bash
+python -m eagle.dashboard --config eagle/dashboard/fixtures/example.config.yaml
+```
+
+That serves `http://127.0.0.1:8050/`. `--host` and `--port` override the bind address. The page reloads ticks and trades on `dcc.Interval` at the configured poll interval. The first paint already includes the current database contents.
+
+## Config keys
+
+The dashboard reads these keys and no others. `storage.db_path` is the engine's database path. The other keys are the names this slice uses until the engine's config is the source of truth; relative `storage.db_path` is resolved against the directory that contains the config file.
+
+| Key | Meaning |
+| --- | --- |
+| `storage.db_path` | SQLite file. Opened with a `file:...?mode=ro` URI. |
+| `lce.open_low` | LCE chart line. Must sit below `close_target`. Default `0.85` when omitted. |
+| `lce.close_target` | LCE chart line. Default `0.90` when omitted. |
+| `lce.open_high` | LCE chart line. Must sit above `close_target`. Default `0.95` when omitted. |
+| `dashboard.poll_interval_seconds` | Positive refresh interval. The page converts it to milliseconds. |
+
+Example:
+
+```yaml
+storage:
+  db_path: data/eagle.db
+lce:
+  open_low: 0.85
+  close_target: 0.90
+  open_high: 0.95
+dashboard:
+  poll_interval_seconds: 2
+```
+
+## Seed
+
+`eagle/dashboard/fixtures/seed.db` is a committed demo database. It is one continuous 10-minute series from 2026-03-02 18:00 through 2026-03-03 05:50, with ticks, orders, fills, and trades. Regenerate it with:
+
+```bash
+python -m eagle.dashboard.seed --force
+```
+
+`--db` writes somewhere else. Without `--force`, the command refuses to replace an existing file. `seed_database()` in `eagle.dashboard.seed` is the same writer for tests.
+
+The seed is deterministic. Each tick stores `lce` as `hydroxide_price / carbonate_price`, and the ratio runs from about 0.83 to 0.97. Trade prices are copied from the tick at that timestamp, so chart markers sit on the series. Short hydroxide opens are at or above `open_high` (0.95), the long hydroxide open is at or below `open_low` (0.85), and closes are within 0.002 of `close_target` (0.90). Markers are a green triangle-up for open long hydroxide, a red triangle-down for open short hydroxide, and a black X for close.
+
+## What the page shows
+
+* Lithium hydroxide and lithium carbonate prices, plus LCE.
+* The LCE chart has dashed lines at `open_low`, `close_target`, and `open_high`.
+* Every chart marks each trade: green triangle-up for `open` / `long_hydroxide`, red triangle-down for `open` / `short_hydroxide`, black X for `close`.
+* Charts always show the full trade set. The table filters do not hide markers.
+* The trade table filters by date range, side (`long_hydroxide` or `short_hydroxide`), and event (`open` or `close`). A date is the `YYYY-MM-DD` prefix of the ISO-8601 `ts`.
+* **Export CSV** downloads the filtered table.
+
+The reader expects this contract. A database with no `ticks` or `trades` table behaves as empty and the page still renders.
+
+| Table | Columns |
+| --- | --- |
+| `ticks` | `ts`, `hydroxide_symbol`, `carbonate_symbol`, `hydroxide_price`, `carbonate_price`, `lce` |
+| `orders` | `id`, `ts`, `leg`, `symbol`, `direction`, `offset`, `volume`, `price`, `status` |
+| `fills` | `id`, `order_id`, `ts`, `symbol`, `price`, `volume` |
+| `trades` | `id`, `ts`, `event` (`open` \| `close`), `side` (`long_hydroxide` \| `short_hydroxide`), `lots`, `hydroxide_price`, `carbonate_price`, `lce`, `pnl` |
+
+`ts` is ISO-8601 text. The dashboard does not write orders or fills; the seed includes them so the file matches the contract.
+
+## Tests
+
+```bash
+pytest tests/dashboard
+```
+
+The tests cover tick and trade loading, date/side/event filters, read-only open (`mode=ro`, writes fail), an empty database, and the chart markers and threshold lines.
