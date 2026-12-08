@@ -1,0 +1,12 @@
+# Demo config for the dashboard. Relative db paths resolve next to this file.
+# Production uses config.yaml. The keys below are the ones the dashboard reads.
+storage:
+  db_path: seed.db
+
+lce:
+  open_low: -80
+  close_target: 0
+  open_high: 80
+
+dashboard:
+  poll_interval_seconds: 2
