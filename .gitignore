@@ -218,3 +218,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Eagle local config, secrets, and runtime state.
+# config.example.yaml is the tracked template and must stay committable.
+config.yaml
+!config.example.yaml
+*.db
+eagle.sqlite3
+*.sqlite3
+data/
+logs/
+.env
