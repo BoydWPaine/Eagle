@@ -3,5 +3,5 @@ dash
 plotly
 pandas
 pyyaml
-tqsdk
+tqsdk>=3.3.0
 pydantic>=2
