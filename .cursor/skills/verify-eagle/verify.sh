@@ -31,6 +31,10 @@ CLEANED=0
 KEEP_PROCS=0
 ENGINE_ARGS=()
 EAGLE_RUN_MODE="sim"
+# Set when config.example.yaml is rewritten into the evidence directory.
+SIM_CONFIG=""
+SIM_DB=""
+SIM_POLL=""
 
 usage() {
   cat <<'EOF'
@@ -136,10 +140,15 @@ stop_recorded_pids() {
       continue
     fi
     if kill -0 "$pid" 2>/dev/null; then
-      # setsid makes this pid the process-group leader. Signal the group we
-      # started, then the pid itself if it is still alive.
-      kill -- "-${pid}" 2>/dev/null || true
-      sleep 0.2
+      # setsid makes this pid the process-group leader. SIGINT lets the
+      # engine close sqlite. Then signal the group we started, then the pid
+      # itself if it is still alive.
+      kill -INT -- "-${pid}" 2>/dev/null || true
+      sleep 1
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -- "-${pid}" 2>/dev/null || true
+        sleep 0.2
+      fi
       if kill -0 "$pid" 2>/dev/null; then
         kill "$pid" 2>/dev/null || true
         sleep 0.2
@@ -282,6 +291,176 @@ run_lint_and_tests() {
   fi
 }
 
+# Rewrite config.example.yaml into the evidence directory.
+# Credential values from the example are never written. This engine's
+# load_config rejects an empty credential string, so each credential field
+# is set to the non-secret token "blank".
+prepare_sim_config() {
+  local src="$ROOT/config.example.yaml"
+  SIM_CONFIG="$EVIDENCE/sim.config.yaml"
+  SIM_DB="$EVIDENCE/eagle.sqlite3"
+  if ! "$PY" - "$src" "$SIM_CONFIG" "$SIM_DB" "$ROOT" \
+    >"$EVIDENCE/sim-config.out" 2>"$EVIDENCE/sim-config.err" <<'PY'
+import sys
+from pathlib import Path
+
+import yaml
+
+src, dest, db_path, root = sys.argv[1:]
+source = Path(src)
+target = Path(dest)
+repo = Path(root).resolve()
+resolved = target.resolve()
+if resolved == repo or repo in resolved.parents:
+    raise SystemExit("refusing to write sim config inside the repo")
+if not source.is_file():
+    raise SystemExit("config.example.yaml is missing")
+try:
+    data = yaml.safe_load(source.read_text(encoding="utf-8"))
+except yaml.YAMLError:
+    raise SystemExit("config.example.yaml is not valid YAML") from None
+if not isinstance(data, dict):
+    raise SystemExit("config.example.yaml root is not a mapping")
+
+# load_config (_text) rejects "" . "blank" is not copied from the example.
+CREDENTIAL_KEYS = {
+    "user",
+    "username",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "account",
+    "account_id",
+    "broker_id",
+}
+BLANK = "blank"
+
+
+def blank_credentials(node):
+    if isinstance(node, dict):
+        for key in list(node):
+            if str(key).lower() in CREDENTIAL_KEYS:
+                node[key] = BLANK
+            else:
+                blank_credentials(node[key])
+    elif isinstance(node, list):
+        for item in node:
+            blank_credentials(item)
+
+
+blank_credentials(data)
+data["mode"] = "sim"
+data["live_trading_confirmed"] = False
+storage = data.get("storage")
+if not isinstance(storage, dict):
+    storage = {}
+    data["storage"] = storage
+storage["db_path"] = db_path
+target.write_text(
+    yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+    encoding="utf-8",
+)
+written = target.read_text(encoding="utf-8")
+if any(marker in written for marker in ("YOUR_TQSDK", "YOUR_BROKER")):
+    target.unlink(missing_ok=True)
+    raise SystemExit("refusing to keep sim config; example credential text remained")
+reloaded = yaml.safe_load(written)
+if not isinstance(reloaded, dict) or reloaded.get("mode") != "sim":
+    target.unlink(missing_ok=True)
+    raise SystemExit("mode was not set to sim")
+if reloaded.get("live_trading_confirmed") is not False:
+    target.unlink(missing_ok=True)
+    raise SystemExit("live_trading_confirmed was not set to false")
+got = (reloaded.get("storage") or {}).get("db_path")
+if got != db_path:
+    target.unlink(missing_ok=True)
+    raise SystemExit("storage.db_path was not pointed at the evidence directory")
+
+
+def credential_fields_blank(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if str(key).lower() in CREDENTIAL_KEYS:
+                if value != BLANK:
+                    raise SystemExit("a credential field was not blanked")
+            else:
+                credential_fields_blank(value)
+    elif isinstance(node, list):
+        for item in node:
+            credential_fields_blank(item)
+
+
+credential_fields_blank(reloaded)
+market = reloaded.get("market")
+poll = 5
+if isinstance(market, dict) and "poll_interval_seconds" in market:
+    poll = market["poll_interval_seconds"]
+print(poll)
+PY
+  then
+    say "----- sim config -----"
+    if [[ -f "$EVIDENCE/sim-config.err" ]]; then
+      tee -a "$LOG" <"$EVIDENCE/sim-config.err"
+    fi
+    mark_fail "could not write a sim config from config.example.yaml (see $EVIDENCE/sim-config.err)"
+    SIM_CONFIG=""
+    SIM_DB=""
+    return 1
+  fi
+  SIM_POLL="$(tr -d '[:space:]' <"$EVIDENCE/sim-config.out")"
+  printf '%s\n' "$SIM_POLL" >"$EVIDENCE/sim.poll"
+  say "sim config: ${SIM_CONFIG}"
+  say "sim storage.db_path: ${SIM_DB}"
+  say "sim poll_interval_seconds: ${SIM_POLL} (credential fields set to blank; values not printed)"
+  return 0
+}
+
+# Print two tokens: ticks count and trades count.
+# missing/absent/error are used when the file or table cannot be counted.
+query_counts() {
+  "$PY" - "$1" <<'PY'
+import sqlite3
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+if not path.is_file():
+    print("missing missing")
+    raise SystemExit(0)
+
+SQL = {
+    "ticks": "SELECT COUNT(*) FROM ticks",
+    "trades": "SELECT COUNT(*) FROM trades",
+}
+
+
+def cell(conn, table):
+    found = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table,),
+    ).fetchone()
+    if found is None:
+        return "absent"
+    return str(int(conn.execute(SQL[table]).fetchone()[0]))
+
+
+try:
+    conn = sqlite3.connect(path, timeout=2)
+except sqlite3.Error:
+    print("error error")
+    raise SystemExit(0)
+try:
+    ticks = cell(conn, "ticks")
+    trades = cell(conn, "trades")
+finally:
+    conn.close()
+print(f"{ticks} {trades}")
+PY
+}
+
 choose_engine_command() {
   local help_text help_rc
   help_text="$("$PY" -m eagle --help 2>&1)"
@@ -323,7 +502,7 @@ choose_engine_command() {
 }
 
 start_engine() {
-  local log pid rc cred_unset key upper alive
+  local log pid rc cred_unset key upper alive wait_s _i counts ticks trades
   # eagle/dashboard alone makes eagle/ exist, but python -m eagle needs this file.
   if [[ ! -f "$ROOT/eagle/__main__.py" ]]; then
     mark_absent "python -m eagle --help (no eagle/__main__.py)"
@@ -341,6 +520,22 @@ start_engine() {
     mark_fail "setsid is not available; refusing to start the engine without a private process group"
     return 0
   fi
+  SIM_CONFIG=""
+  SIM_DB=""
+  SIM_POLL=""
+  if [[ -f "$ROOT/config.example.yaml" ]]; then
+    if ! prepare_sim_config; then
+      return 0
+    fi
+    # eagle/__main__.py reads --config (default config.yaml). --mode overrides
+    # EAGLE_MODE and the file. --mode sim is the offline feed; a config whose
+    # mode is sim, with no --mode flag, connects through TqSim instead.
+    if ! grep -q -F -- '--config' "$EVIDENCE/eagle-help.txt"; then
+      mark_fail "eagle --help does not document --config; refusing to start without the config the engine reads"
+      return 0
+    fi
+    ENGINE_ARGS+=(--config "$SIM_CONFIG")
+  fi
   log="$EVIDENCE/engine.log"
   cred_unset=()
   while IFS='=' read -r key _; do
@@ -350,15 +545,39 @@ start_engine() {
       cred_unset+=("-u" "$key")
     fi
   done < <(env)
+  say "starting: python -m eagle ${ENGINE_ARGS[*]:-} (EAGLE_MODE=${EAGLE_RUN_MODE})"
   env "${cred_unset[@]}" \
     EAGLE_MODE="$EAGLE_RUN_MODE" \
     setsid "$PY" -m eagle "${ENGINE_ARGS[@]}" >"$log" 2>&1 &
   pid=$!
+  printf '%s\n' "$pid" >"$EVIDENCE/engine.pid"
   printf '%s\n' "$pid" >>"$PIDFILE"
   rc=0
   alive=0
-  local _i
-  for _i in 1 2 3 4 5 6 7 8; do
+  wait_s=8
+  if [[ -n "$SIM_DB" ]]; then
+    if ! wait_s="$("$PY" - "$SIM_POLL" <<'PY'
+import math
+import sys
+
+try:
+    poll = float(sys.argv[1])
+except ValueError:
+    poll = 5.0
+if poll != poll or poll < 0:
+    poll = 5.0
+bound = math.ceil(poll) * 2 + 20
+bound = max(12, min(90, bound))
+print(bound)
+PY
+    )"; then
+      mark_fail "could not compute the sim wait bound"
+      return 0
+    fi
+    printf '%s\n' "$wait_s" >"$EVIDENCE/sim.wait"
+    say "sim wait bound: ${wait_s}s (poll_interval_seconds=${SIM_POLL})"
+  fi
+  for _i in $(seq 1 "$wait_s"); do
     if ! kill -0 "$pid" 2>/dev/null; then
       wait "$pid" || rc=$?
       alive=0
@@ -370,6 +589,16 @@ start_engine() {
       tail -n 40 "$log" | tee -a "$LOG"
       mark_fail "engine log contains a traceback (see $log)"
       return 0
+    fi
+    if [[ -n "$SIM_DB" && -f "$SIM_DB" ]]; then
+      counts="$(query_counts "$SIM_DB" 2>/dev/null || true)"
+      ticks="${counts%% *}"
+      trades="${counts#* }"
+      trades="${trades%% *}"
+      if [[ "$ticks" =~ ^[0-9]+$ && "$trades" =~ ^[0-9]+$ && "$ticks" -gt 0 && "$trades" -gt 0 ]]; then
+        say "sim database has ticks=${ticks} trades=${trades} after ${_i}s"
+        break
+      fi
     fi
     sleep 1
   done
@@ -586,92 +815,56 @@ PY
   fi
 }
 
-# Print the sqlite path named by storage.db_path. Relative paths are from the
-# repo root, which is the process cwd. Stdout is only that path.
-read_storage_db_path() {
-  local config_file="$1"
-  "$PY" -c '
-import sys
-from pathlib import Path
-
-import yaml
-
-config_path = Path(sys.argv[1])
-root = Path(sys.argv[2])
-data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-if not isinstance(data, dict):
-    raise SystemExit("config root is not a mapping")
-storage = data.get("storage")
-if not isinstance(storage, dict) or "db_path" not in storage:
-    raise SystemExit("storage.db_path is missing")
-db_path = storage["db_path"]
-if not isinstance(db_path, str) or not db_path.strip():
-    raise SystemExit("storage.db_path is empty")
-resolved = Path(db_path)
-if not resolved.is_absolute():
-    resolved = root / resolved
-print(resolved)
-' "$config_file" "$ROOT"
-}
-
 drive_trade_history() {
-  local config_file="" config_label db db_path
-  # The file the engine would read wins. The example is the tracked template.
-  if [[ -f "$ROOT/config.yaml" ]]; then
-    config_file="$ROOT/config.yaml"
-  elif [[ -f "$ROOT/config.example.yaml" ]]; then
-    config_file="$ROOT/config.example.yaml"
+  local missing=() base db poll pidfile counts ticks trades
+  # Not present only when the engine entrypoint or the example config is absent.
+  # A fixture database in the checkout is not this step.
+  if [[ ! -f "$ROOT/eagle/__main__.py" ]]; then
+    missing+=("eagle/__main__.py")
   fi
-
-  if [[ -n "$config_file" ]]; then
-    config_label="${config_file#"$ROOT"/}"
-    if [[ -z "${PY:-}" ]]; then
-      mark_fail "trade history sqlite did not run because ${config_label} is present but Python is not available to read storage.db_path"
-      return 0
-    fi
-    if ! db_path="$(read_storage_db_path "$config_file" 2>"$EVIDENCE/storage-db-path.err")"; then
-      say "----- storage.db_path from ${config_label} -----"
-      if [[ -f "$EVIDENCE/storage-db-path.err" ]]; then
-        tee -a "$LOG" <"$EVIDENCE/storage-db-path.err"
-      fi
-      mark_fail "could not read storage.db_path from ${config_label}"
-      return 0
-    fi
-    say "trade history config: ${config_label} storage.db_path=${db_path}"
-    if [[ ! -e "$db_path" ]]; then
-      mark_absent "trade history sqlite (storage.db_path ${db_path} from ${config_label} is not present on this ref)"
-      return 0
-    fi
-    if [[ ! -f "$db_path" ]]; then
-      mark_fail "storage.db_path ${db_path} from ${config_label} exists but is not a file"
-      return 0
-    fi
-    db="$db_path"
-  else
-    db="$(
-      find "$ROOT" -type f \( -name '*.db' -o -name '*.sqlite3' \) \
-        -not -path '*/.git/*' \
-        -not -path '*/.venv/*' \
-        -not -path '*/.egg-info/*' \
-        -print -quit 2>/dev/null || true
-    )"
-    if [[ -z "$db" ]]; then
-      mark_absent "trade history sqlite (no config.yaml or config.example.yaml, and no .db or .sqlite3 file in the checkout)"
-      return 0
-    fi
+  if [[ ! -f "$ROOT/config.example.yaml" ]]; then
+    missing+=("config.example.yaml")
   fi
-  if ! command -v sqlite3 >/dev/null 2>&1; then
-    mark_fail "sqlite3 is not installed; found ${db}"
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    mark_absent "trade history sqlite (missing ${missing[*]})"
     return 0
   fi
-  say "----- sqlite3 ${db} .tables -----"
-  set -o pipefail
-  if sqlite3 "$db" ".tables" | tee -a "$LOG"; then
-    set +o pipefail
-    mark_pass "listed tables in ${db} (read-only)"
-  else
-    set +o pipefail
-    mark_fail "sqlite3 could not list tables in ${db}"
+  if [[ -z "${PY:-}" ]]; then
+    mark_fail "trade history sqlite did not run because Python is not available"
+    return 0
+  fi
+  base="$EVIDENCE"
+  if [[ ! -f "$base/sim.config.yaml" && -f /tmp/eagle-verify/latest/sim.config.yaml ]]; then
+    base="/tmp/eagle-verify/latest"
+  fi
+  if [[ ! -f "$base/sim.config.yaml" ]]; then
+    mark_fail "trade history sqlite did not run: config.example.yaml and eagle/__main__.py are present, but the sim config was not written in the evidence directory"
+    return 0
+  fi
+  db="$base/eagle.sqlite3"
+  poll="unknown"
+  if [[ -f "$base/sim.poll" ]]; then
+    poll="$(tr -d '[:space:]' <"$base/sim.poll")"
+  fi
+  pidfile="$base/engine.pid"
+  if [[ -f "$pidfile" ]]; then
+    stop_recorded_pids "$pidfile"
+  fi
+  counts="$(query_counts "$db" 2>>"$LOG" || true)"
+  ticks="${counts%% *}"
+  trades="${counts#* }"
+  trades="${trades%% *}"
+  say "trade history db: ${db}"
+  say "trade history poll_interval_seconds: ${poll}"
+  say "trade history ticks=${ticks} trades=${trades}"
+  if [[ "$ticks" =~ ^[0-9]+$ && "$trades" =~ ^[0-9]+$ && "$ticks" -gt 0 && "$trades" -gt 0 ]]; then
+    mark_pass "trade history ticks=${ticks} trades=${trades}"
+    return 0
+  fi
+  mark_fail "trade history ticks=${ticks} trades=${trades} db=${db} poll_interval_seconds=${poll}. Offline sim sleeps poll_interval_seconds before each quote, then writes a tick. It writes a trade when the ratio is below lce.open_low or above lce.open_high, or when an open position is within lce.close_tolerance of lce.close_target. Built-in quote ratios are 0.80, 0.88, 0.90, 0.90. Example open_low 0.85 opens on the first quote, so both tables have rows after one poll interval once import has finished. Thresholds that contain every quote never write a trade, at any duration. The harness waits min(90, max(12, ceil(poll)*2+20)) seconds, does not change those thresholds, and does not insert rows."
+  if [[ -f "$base/engine.log" ]]; then
+    say "----- engine.log (tail) -----"
+    tail -n 20 "$base/engine.log" | tee -a "$LOG"
   fi
 }
 

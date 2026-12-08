@@ -8,7 +8,7 @@ person reaches it, how the harness drives it, and what commonly goes wrong.
 | --- | --- | --- |
 | Engine sim / backtest run | [engine-sim-run.md](engine-sim-run.md) | TqSim and TqBacktest are constructed with no credentials. `eagle/__main__.py` is absent, so `python -m eagle --help` and the engine start are not present on this ref. |
 | Dashboard view | [dashboard-view.md](dashboard-view.md) | Screenshot and `import eagle.dashboard` are not present on this ref. |
-| Trade history in SQLite | [trade-history-sqlite.md](trade-history-sqlite.md) | No `config.yaml`, no `config.example.yaml`, and no `*.db` or `*.sqlite3` file. The step is not present on this ref. No database is created to fake this. |
+| Trade history in SQLite | [trade-history-sqlite.md](trade-history-sqlite.md) | `eagle/__main__.py` or `config.example.yaml` is absent, so the step is not present on this ref. A fixture database is not a substitute. No database is created to fake this. |
 | Config loading | [config-loading.md](config-loading.md) | `config.example.yaml` is not in this checkout yet. Steps that open it are not present on this ref. `config.yaml` must stay untracked. |
 
 The harness prints `not present on this ref` for a missing tree. That line is
