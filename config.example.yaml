@@ -34,6 +34,23 @@ order_type: limit
 market:
   poll_interval_seconds: 5
 
+# GFEX sessions in Beijing time. Bounds are inclusive.
+# The engine polls, evaluates LCE, and sends orders only inside these windows
+# on the listed weekdays. Outside them it waits and does not close a position.
+# enforce: false is sim and backtest only. Live mode refuses to start when
+# enforcement is off. --ignore-sessions is the same switch on the command line.
+sessions:
+  enforce: true
+  timezone: "Asia/Shanghai"
+  weekdays: [mon, tue, wed, thu, fri]
+  sessions:
+    - start: "09:00:01"
+      end: "10:14:59"
+    - start: "10:30:01"
+      end: "11:29:59"
+    - start: "13:30:01"
+      end: "14:59:59"
+
 lce:
   open_low: 0.85
   close_target: 0.90

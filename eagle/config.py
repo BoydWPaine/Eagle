@@ -6,6 +6,9 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
+from pydantic import ValidationError
+
+from eagle.sessions import SessionsConfig
 from eagle.strategy import StrategyParams
 
 MODES = ("sim", "live")
@@ -46,6 +49,7 @@ class Config:
     close_tolerance: float
     order_type: str
     db_path: str
+    sessions: SessionsConfig
 
     def strategy_params(self) -> StrategyParams:
         return StrategyParams(
@@ -76,6 +80,7 @@ def offline_config() -> Config:
         close_tolerance=0.002,
         order_type="limit",
         db_path="data/eagle.sqlite3",
+        sessions=SessionsConfig(),
     )
 
 
@@ -107,6 +112,7 @@ def load_config(path: str | Path) -> Config:
             "lce",
             "storage",
             "dashboard",
+            "sessions",
         },
     )
     # The dashboard reads this file too. Its section is not an engine setting.
@@ -176,6 +182,7 @@ def load_config(path: str | Path) -> Config:
         {"db_path"},
     )
     db_path = _text(_require_key(storage, "db_path", "storage"), "storage.db_path")
+    sessions = _sessions(data.get("sessions", None), "sessions" in data)
     config = Config(
         tqsdk=tqsdk,
         broker=broker,
@@ -191,10 +198,28 @@ def load_config(path: str | Path) -> Config:
         close_tolerance=close_tolerance,
         order_type=order_type,
         db_path=db_path,
+        sessions=sessions,
     )
     if config.mode == "live" and config.live_trading_confirmed:
         _reject_placeholders(config)
     return config
+
+
+def _sessions(value: object, present: bool) -> SessionsConfig:
+    if not present:
+        return SessionsConfig()
+    if value is None:
+        raise ConfigError("sessions must not be null")
+    try:
+        return SessionsConfig.model_validate(value)
+    except ValidationError as exc:
+        parts: list[str] = []
+        for err in exc.errors():
+            loc = ".".join(str(part) for part in err["loc"])
+            msg = str(err["msg"])
+            parts.append(f"{loc}: {msg}" if loc else msg)
+        detail = "; ".join(parts) if parts else str(exc)
+        raise ConfigError(f"sessions: {detail}") from exc
 
 
 def _auth(value: object) -> TqAuthConfig:

@@ -18,6 +18,10 @@ cycle and exits. `EAGLE_MODE` sets the same mode when `--mode` is omitted.
 `python -m eagle --config config.yaml` with `mode: sim` in the file still
 opens TqSim through TqSdk. `--mode live` uses the live guard below.
 
+`--ignore-sessions` lets sim and backtest poll outside GFEX hours. Live mode
+refuses that flag, and refuses `sessions.enforce: false`, then exits nonzero
+before it connects.
+
 Dependencies (`PyYAML`, `tqsdk`, `pytest`, `ruff`) come from `pyproject.toml`.
 
 ## Contracts
@@ -142,6 +146,35 @@ is ignored in sim and required in the file anyway. Live mode with
 The process prints either `Live trading confirmed` or `Using TqSim` before
 it connects. Passwords are not logged.
 
+## Trading sessions
+
+Quote polls, LCE decisions, and orders run only while GFEX is in session.
+The engine clock is timezone-aware UTC (`datetime.now(timezone.utc)`), then
+`zoneinfo` converts that instant to `Asia/Shanghai` for every check. The
+machine's local zone is America/Halifax. It is not used to decide whether
+the session is open. Naive datetimes are rejected.
+
+Sessions are Monday–Friday by the Beijing date. Bounds are inclusive:
+
+| Start | End |
+| --- | --- |
+| 09:00:01 | 10:14:59 |
+| 10:30:01 | 11:29:59 |
+| 13:30:01 | 14:59:59 |
+
+Outside those windows the engine does not poll, does not decide, and does
+not send orders. An open position stays open until a later session. The
+process sleeps until the next open, waking at least every 60 seconds so the
+sleep cannot run past that open, and logs the next open in Beijing time and
+in local time.
+
+`sessions.enforce` defaults to true. `--ignore-sessions` turns enforcement
+off for `sim` and `backtest` so a check can run outside trading hours. Live
+mode refuses either switch and exits nonzero before connecting.
+
+`tzdata` is listed in `requirements.txt` so `zoneinfo` still has the IANA
+database when the operating system copy is missing.
+
 ## Config
 
 `config.example.yaml` is the template shared with the dashboard. Unknown
@@ -164,16 +197,26 @@ Required keys are `tqsdk.user`, `tqsdk.password`, `broker.broker_id`,
 | `lce.close_target` | `0.90` |
 | `lce.close_tolerance` | `0.002` |
 | `order_type` | `limit` |
+| `sessions.enforce` | `true` |
+| `sessions.timezone` | `Asia/Shanghai` |
+| `sessions.weekdays` | `mon`, `tue`, `wed`, `thu`, `fri` |
+| `sessions.sessions` | the three GFEX windows above |
 
 `mode` is `sim` or `live`. `order_type` is `market` or `limit`. `lots` is an
 integer >= 1. `lce.open_high` must be greater than `lce.open_low`. The two
 contract symbols must differ. `broker.broker_id` is the TqSdk futures-company
 name, for example `H海通期货`, not a number.
 
+`sessions.timezone` must be an IANA name. `sessions.weekdays` uses `mon`,
+`tue`, `wed`, `thu`, `fri`, `sat`, and `sun`. Each window is `HH:MM:SS`,
+`start` must be before `end`, and the windows must not overlap. Omit
+`sessions` to keep the defaults. `sessions.enforce` is true or false.
+
 `market.poll_interval_seconds` is how long each poll waits for a quote update
 before it computes LCE from the latest values. The session also wakes earlier
 when a quote changes, then keeps waiting until the interval ends so the
-decision uses the prices at the end of the window.
+decision uses the prices at the end of the window. That wait runs only during
+a GFEX trading session. Outside those hours the engine does not poll.
 
 Do not commit `config.yaml` or the sqlite file. This repo's ignore list does
 not currently name `config.yaml` or `eagle.sqlite3`; keep them out of commits.
@@ -252,11 +295,12 @@ reads this shape.
 | `eagle/strategy.py` | LCE, state machine, leg orders, PnL. No TqSdk |
 | `eagle/execution.py` | Live guard, paper fills, TqSdk orders |
 | `eagle/market.py` | Tradable-symbol rule and TqSdk quotes |
-| `eagle/engine.py` | One poll wired to storage |
+| `eagle/engine.py` | One poll wired to storage, idle outside GFEX sessions |
+| `eagle/sessions.py` | Beijing session clock (`is_open`, `next_open`) |
 | `eagle/storage.py` | The sqlite contract |
 
 Tests in `tests/backend` cover the state machine, LCE, config, the live
-guard, the schema, and a scripted market. They do not log in to TqSdk.
+guard, GFEX session hours, the schema, and a scripted market. They do not log in to TqSdk.
 The paper executor used there fills at the decision last price. It is not
 a second market-data source. The process started with `python -m eagle`
 always uses TqSdk for quotes and orders.

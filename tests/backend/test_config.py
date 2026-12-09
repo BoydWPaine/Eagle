@@ -84,6 +84,17 @@ def test_example_config_loads_with_placeholders():
     assert loaded.db_path == "eagle.sqlite3"
     assert loaded.tqsdk.user == "YOUR_TQSDK_USER"
     assert "YOUR_" in loaded.tqsdk.password
+    assert loaded.sessions.enforce is True
+    assert loaded.sessions.timezone == "Asia/Shanghai"
+    assert tuple(loaded.sessions.weekdays) == ("mon", "tue", "wed", "thu", "fri")
+    windows = [
+        (window.start.isoformat(), window.end.isoformat()) for window in loaded.sessions.sessions
+    ]
+    assert windows == [
+        ("09:00:01", "10:14:59"),
+        ("10:30:01", "11:29:59"),
+        ("13:30:01", "14:59:59"),
+    ]
 
 
 def test_defaults_fill_optional_keys(tmp_path):
@@ -115,6 +126,9 @@ dashboard:
     assert loaded.poll_interval_seconds == 5
     assert loaded.strategy_params().close_target == 0.9
     assert not hasattr(loaded, "dashboard")
+    assert loaded.sessions.enforce is True
+    assert loaded.sessions.timezone == "Asia/Shanghai"
+    assert len(loaded.sessions.sessions) == 3
 
 
 def test_missing_file():
@@ -191,6 +205,97 @@ def test_live_confirmed_rejects_placeholders():
             load_config(path)
     finally:
         path.unlink(missing_ok=True)
+
+
+def test_sessions_block_can_turn_enforcement_off(tmp_path):
+    path = _write(
+        tmp_path / "enforce.yaml",
+        _base()
+        + """
+sessions:
+  enforce: false
+""",
+    )
+    loaded = load_config(path)
+    assert loaded.sessions.enforce is False
+    assert len(loaded.sessions.sessions) == 3
+
+
+@pytest.mark.parametrize("start,end", [("10:00:00", "10:00:00"), ("11:00:00", "10:00:00")])
+def test_sessions_reject_start_not_before_end(tmp_path, start, end):
+    path = _write(
+        tmp_path / "bounds.yaml",
+        _base()
+        + f"""
+sessions:
+  sessions:
+    - start: "{start}"
+      end: "{end}"
+""",
+    )
+    with pytest.raises(ConfigError, match="start must be before end"):
+        load_config(path)
+
+
+def test_sessions_reject_overlaps(tmp_path):
+    path = _write(
+        tmp_path / "overlap.yaml",
+        _base()
+        + """
+sessions:
+  sessions:
+    - start: "09:00:01"
+      end: "10:30:00"
+    - start: "10:30:00"
+      end: "11:29:59"
+""",
+    )
+    with pytest.raises(ConfigError, match="overlap"):
+        load_config(path)
+
+
+def test_sessions_accept_a_one_second_gap(tmp_path):
+    path = _write(
+        tmp_path / "gap.yaml",
+        _base()
+        + """
+sessions:
+  sessions:
+    - start: "09:00:01"
+      end: "10:14:59"
+    - start: "10:15:00"
+      end: "10:20:00"
+""",
+    )
+    loaded = load_config(path)
+    assert loaded.sessions.sessions[1].start.isoformat() == "10:15:00"
+
+
+@pytest.mark.parametrize("day", ["monday", "Mon", "fri."])
+def test_sessions_reject_bad_weekdays(tmp_path, day):
+    path = _write(
+        tmp_path / "day.yaml",
+        _base()
+        + f"""
+sessions:
+  weekdays: [{day}]
+""",
+    )
+    with pytest.raises(ConfigError, match="weekday"):
+        load_config(path)
+
+
+def test_sessions_reject_bad_timezone(tmp_path):
+    path = _write(
+        tmp_path / "zone.yaml",
+        _base()
+        + """
+sessions:
+  timezone: "Not/AZone"
+""",
+    )
+    with pytest.raises(ConfigError, match="timezone"):
+        load_config(path)
 
 
 def test_live_confirmed_accepts_real_looking_values(tmp_path):
