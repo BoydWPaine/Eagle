@@ -1,0 +1,65 @@
+# Session gating
+
+The engine polls, evaluates LCE, and sends orders only inside the GFEX day
+session. Outside that window it logs `idle outside GFEX session` and writes
+no ticks. Live mode refuses to turn that enforcement off.
+
+`eagle/sessions.py` is the clock. `is_open` and `next_open` take a
+timezone-aware UTC instant and convert it with `zoneinfo` to
+`sessions.timezone` (`Asia/Shanghai` by default). The process clock is
+`datetime.now(UTC)`. There is no env var and no config field that replaces
+that clock. The machine's local zone is not used to decide whether the
+session is open.
+
+Default windows are Beijing time, bounds inclusive, weekdays `mon`–`fri`:
+
+| Start | End |
+| --- | --- |
+| 09:00:01 | 10:14:59 |
+| 10:30:01 | 11:29:59 |
+| 13:30:01 | 14:59:59 |
+
+There is no night window. The morning break (`10:15:00`–`10:30:00`) and the
+lunch break are closed. `sessions.enforce` defaults to true.
+`--ignore-sessions` turns enforcement off for sim and backtest.
+`sessions.enforce: false` is the same switch in the file. Live mode refuses
+both and exits before `connect`.
+
+## Sub-features
+
+- Idle outside a session with enforcement on: the log contains `idle outside GFEX session` and `ticks` stays 0.
+- Live refusal: `python -m eagle --mode live --ignore-sessions` exits 1 with `error: refusing to disable GFEX session enforcement in live mode` and does not reach `Using TqSim` or `connect`.
+
+## How to get to it (user POV)
+
+1. Install the project (`pip install -e ".[dev]"`). `tzdata` is a runtime dependency so `zoneinfo` can load `Asia/Shanghai` when the OS zone database is missing.
+2. Copy `config.example.yaml` to an untracked `config.yaml`. Leave `sessions.enforce` true.
+3. Outside the windows above, `python -m eagle --mode sim` waits and logs the next Beijing open. `python -m eagle --mode sim --ignore-sessions` polls anyway.
+4. `python -m eagle --mode live --ignore-sessions` exits nonzero before any TqSdk connection.
+
+## Driving it with verify.sh
+
+```bash
+.cursor/skills/verify-eagle/verify.sh
+```
+
+What the harness does:
+
+- The trade-history sim is a different process. It passes `--ignore-sessions` so its ticks do not depend on the clock. This check does not.
+- If `eagle/__main__.py`, `eagle/sessions.py`, or `config.example.yaml` is missing, both steps print `not present on this ref`.
+- Otherwise it writes `<evidence>/session-idle.config.yaml` the same way as the sim config: credential fields are `blank`, `mode` is `sim`, `live_trading_confirmed` is false, and the database is `<evidence>/session-idle.sqlite3`. `sessions.enforce` is true. The windows and weekdays come from the example. The report compares them to `SessionsConfig()` defaults.
+- It asks `eagle.sessions.is_open` and `next_open` with `datetime.now(UTC)`.
+  - Already outside, and the next open is at least 90 seconds away: keep the real windows. The report names Beijing time and says no hook was applied.
+  - Inside a session, or the next open is closer than 90 seconds: set `sessions.weekdays` to the next weekday so this instant is closed. If that field is missing, replace `sessions.sessions` with a one-second window about three hours ahead. The report names which field moved. The 90 second margin is longer than the 15 second run, so the process cannot wake into the open before it is killed.
+  - Neither field exists on `SessionsConfig`: print `SKIP` with Beijing time and do not start the engine. A skip is not a pass and does not fail the script.
+- The idle command is `python -m eagle --config <evidence>/session-idle.config.yaml --mode sim`. It does not pass `--ignore-sessions`. `TQ_*` and `TQSDK*` are stripped. After the idle line appears, or after 15 seconds, the harness signals that pid. `PASS` requires the idle line, no traceback, and `ticks=0` (and `trades=0`).
+- The live command is `python -m eagle --config <evidence>/session-idle.config.yaml --mode live --ignore-sessions`, bounded by `timeout 15`. `PASS` requires exit 1, the refusal line above, and none of `Using TqSim`, `Live trading confirmed`, `failed to connect`, or a traceback.
+
+## Gotchas
+
+- `--ignore-sessions` on the trade-history sim is required. Leaving it off makes that check idle outside the session and report zero ticks.
+- Passing `--ignore-sessions` on the idle process makes it poll and write ticks. That is a failed idle check.
+- Do not invent a clock env var. The engine does not read one. The weekday and window fields are the hook.
+- A `SKIP` line is not success. Do not rewrite it as `PASS`.
+- The live refusal returns before `resolve_backend`. `Using TqSim` is the line printed immediately before `connect`. Seeing it means the refusal did not hold.
+- The temp config stays under `/tmp/eagle-verify/`. Credential fields are `blank`. Do not commit it.

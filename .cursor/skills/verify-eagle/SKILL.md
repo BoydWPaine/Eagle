@@ -13,7 +13,9 @@ Eagle is the GFEX lithium hydroxide vs lithium carbonate LCE-ratio system.
 This skill checks two surfaces: the CLI engine (`python -m eagle`) and the web
 dashboard (`python -m eagle.dashboard`). Sim and backtest must run with no
 TqSdk account and no broker credentials, using `TqSim` / `TqBacktest` or a
-fake feed. Live mode is out of scope for this harness.
+fake feed. The harness does not open a live TqSdk connection. It does start
+`python -m eagle --mode live --ignore-sessions` with a temp config and
+requires that process to exit nonzero with the refusal text before connect.
 
 The harness is the executable script:
 
@@ -34,6 +36,11 @@ Status vocabulary the script prints:
 
 - `PASS` — the check ran and succeeded.
 - `FAIL` — the check ran and failed. The script exits non-zero.
+- `SKIP` — the session-idle check could not be made deterministic. This is
+  only for a clock that is inside a GFEX session, or within 90 seconds of
+  the next open, when `SessionsConfig` has no `weekdays` or `sessions` field
+  to force a closed instant. A skip is not a pass and does not fail the
+  script. The line says why. The summary counts it on the `skipped:` line.
 - `not present on this ref` — the package, module, or file this step needs is
   not in the checkout. This is not a pass. Do not rewrite it as a skip that
   you then call success, and do not stub the missing tree.
@@ -77,9 +84,12 @@ that only contains `eagle/dashboard/` is not the engine.
 3. Start that file with the flags `eagle/__main__.py` reads. `--config` is
    the YAML path (default `config.yaml`). `--mode` overrides `EAGLE_MODE`
    and the file. `--mode sim` is the offline feed; a config whose `mode` is
-   `sim`, without `--mode`, connects through `TqSim` instead. The command is
-   `python -m eagle --config <evidence>/sim.config.yaml --mode sim`. Require
-   `--config` in the help text before passing it. Strip `TQ_*` and `TQSDK*`
+   `sim`, without `--mode`, connects through `TqSim` instead.
+   `--ignore-sessions` lets sim and backtest poll outside GFEX sessions.
+   The command is
+   `python -m eagle --config <evidence>/sim.config.yaml --mode sim --ignore-sessions`.
+   Require `--config` and `--ignore-sessions` in the help text before
+   passing them. Strip `TQ_*` and `TQSDK*`
    for that process. Do not put secrets on the command line, and do not pass
    `TqAuth`.
 4. If the example is absent, start sim or backtest with no config file. Prefer
@@ -94,7 +104,9 @@ in its log, or it exits 0 with no traceback (a finished backtest). With no
 temp config, that wait is about 8 seconds. With a temp config, keep the
 process until `ticks` and `trades` both have rows, or until
 `min(90, max(12, ceil(poll_interval_seconds) * 2 + 20))` seconds. The offline
-feed sleeps `market.poll_interval_seconds` before the first quote. Record the
+feed sleeps `market.poll_interval_seconds` before the first quote. This start
+passes `--ignore-sessions`, so the wait still reaches ticks and trades when
+the wall clock is outside a GFEX session. Record the
 pid. Drive stops that pid before it counts rows.
 
 Dashboard, only when `eagle/dashboard/` or `eagle/dashboard.py` is in the tree:
@@ -155,7 +167,8 @@ Drive with real commands, not a description of them.
   say `not present on this ref`.
 - Trade history runs only when both `eagle/__main__.py` and
   `config.example.yaml` are in the tree. The harness uses the sim it just
-  started and `<evidence>/eagle.sqlite3` from the temp config. It stops that
+  started (`--mode sim --ignore-sessions`) and `<evidence>/eagle.sqlite3`
+  from the temp config. It stops that
   engine pid, then opens the file with Python's `sqlite3` (the stdlib, not
   the `sqlite3` binary) and counts rows in `ticks` and `trades`. The line
   reports both counts. `PASS` only when both are greater than zero. A missing
@@ -166,6 +179,32 @@ Drive with real commands, not a description of them.
   other database in the checkout (including `data/eagle.sqlite3` and
   dashboard fixtures). If either required file is absent, the step prints
   `not present on this ref`.
+- Session gating runs when `eagle/__main__.py`, `eagle/sessions.py`, and
+  `config.example.yaml` are in the tree. It writes a second temp config,
+  `<evidence>/session-idle.config.yaml`, with credential fields set to
+  `blank`, `mode: sim`, `live_trading_confirmed: false`, `sessions.enforce:
+  true`, and `storage.db_path` at `<evidence>/session-idle.sqlite3`. The
+  schedule comes from the example, which matches `eagle.sessions` defaults:
+  Beijing (`Asia/Shanghai`) weekdays `mon`–`fri`, windows `09:00:01`–`10:14:59`,
+  `10:30:01`–`11:29:59`, and `13:30:01`–`14:59:59`. There is no night window.
+  The engine clock is `datetime.now(UTC)` with no env override. `is_open` and
+  `next_open` decide the instant.
+  - Idle: `python -m eagle --config <evidence>/session-idle.config.yaml --mode sim`
+    with enforcement on and without `--ignore-sessions`. The process must log
+    `idle outside GFEX session` and leave `ticks` and `trades` at 0. The
+    harness waits at most 15 seconds, then signals that pid. When the instant
+    is already outside and the next open is at least 90 seconds away, the
+    config keeps the real windows. When the instant is inside a session, or
+    the next open is closer than 90 seconds, the harness sets
+    `sessions.weekdays` to the next weekday (`sessions.sessions` is the
+    fallback if `weekdays` is not a field) so the instant is closed, and the
+    report names that hook. If neither field exists, the idle check prints
+    `SKIP` and does not start the engine. That is not a pass.
+  - Live refusal: `python -m eagle --config <evidence>/session-idle.config.yaml --mode live --ignore-sessions`
+    must exit 1 with `error: refusing to disable GFEX session enforcement in live mode`
+    on stderr. The log must not contain `Using TqSim`, `Live trading confirmed`,
+    or `failed to connect`. A 15-second timeout bounds the process. `TQ_*` and
+    `TQSDK*` are stripped for both children.
 - Dashboard: when the ready URL exists, open it with headless Chromium via
   Playwright and save a full-page screenshot:
 
@@ -209,7 +248,11 @@ actually run, engine and dashboard logs, `eagle-help.txt`, `dashboard.url`,
 and `dashboard.png`. When the sim config step runs, the directory also keeps
 `sim.config.yaml` (credential fields set to `blank`, example secrets not
 copied), `sim.poll`, `engine.pid`, `engine.log`, and `eagle.sqlite3` plus any
-sqlite wal or shm files the engine left. Cleanup does not delete them.
+sqlite wal or shm files the engine left. When the session-gating steps run,
+the directory also keeps `session-idle.config.yaml`, `session-idle.meta`,
+`session-idle.log`, `session-idle.pid`, `session-idle.sqlite3` (plus wal or
+shm if the engine created them), and `session-live.log`. Cleanup does not
+delete them.
 
 The report you hand back must quote the script output and must list which
 steps were `not present on this ref`.
