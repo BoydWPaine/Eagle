@@ -25,6 +25,7 @@ def test_help_documents_offline_sim_and_backtest():
     text = completed.stdout + completed.stderr
     assert completed.returncode == 0
     assert "--mode" in text
+    assert "--ignore-sessions" in text
     assert "sim" in text
     assert "backtest" in text
 
@@ -39,7 +40,12 @@ def test_backtest_flag_writes_rows_without_connecting(tmp_path, monkeypatch):
 
     monkeypatch.setattr("eagle.__main__.connect", fake_connect)
     output = io.StringIO()
-    code = main(["--config", str(path), "--mode", "backtest"], stdout=output)
+    # Enforcement would wait outside Beijing hours. This test only checks
+    # that backtest stays offline and writes the database.
+    code = main(
+        ["--config", str(path), "--mode", "backtest", "--ignore-sessions"],
+        stdout=output,
+    )
     assert code == 0
     assert called["connect"] is False
     assert "no TqAuth" in output.getvalue()
@@ -50,7 +56,7 @@ def test_backtest_flag_writes_rows_without_connecting(tmp_path, monkeypatch):
 def test_missing_config_sim_uses_builtin_defaults(tmp_path, monkeypatch):
     seen = {}
 
-    def fake_offline(config, mode, max_polls=None):
+    def fake_offline(config, mode, max_polls=None, ignore_sessions=False):
         seen["mode"] = mode
         seen["symbol"] = config.hydroxide_symbol
 
@@ -76,7 +82,7 @@ def test_missing_config_fails_before_connect(capsys):
     assert "config error" in capsys.readouterr().err
 
 
-def _write(tmp_path, mode, confirmed):
+def _write(tmp_path, mode, confirmed, extra=""):
     path = tmp_path / "config.yaml"
     flag = "true" if confirmed else "false"
     path.write_text(
@@ -97,6 +103,7 @@ storage:
   db_path: "{tmp_path / "eagle.sqlite3"}"
 dashboard:
   poll_interval_seconds: 3
+{extra}
 """,
         encoding="utf-8",
     )
@@ -137,3 +144,71 @@ def test_main_selects_sim_or_live_before_connect(tmp_path, monkeypatch, capsys):
     assert seen["backend"] == "sim"
     assert "Using TqSim" in output.getvalue()
     assert load_config(path).mode == "live"
+
+
+def test_sim_ignore_sessions_is_allowed(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_offline(config, mode, max_polls=None, ignore_sessions=False):
+        seen["mode"] = mode
+        seen["ignore"] = ignore_sessions
+        seen["enforce"] = config.sessions.enforce
+
+    monkeypatch.setattr("eagle.__main__.run_offline_session", fake_offline)
+    path = _write(tmp_path, "sim", False)
+    code = main(
+        ["--config", str(path), "--mode", "sim", "--ignore-sessions"],
+        stdout=io.StringIO(),
+    )
+    assert code == 0
+    assert seen == {"mode": "sim", "ignore": True, "enforce": True}
+
+
+def test_sim_enforce_false_is_allowed(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_offline(config, mode, max_polls=None, ignore_sessions=False):
+        seen["ignore"] = ignore_sessions
+        seen["enforce"] = config.sessions.enforce
+
+    monkeypatch.setattr("eagle.__main__.run_offline_session", fake_offline)
+    path = _write(tmp_path, "sim", False, extra="sessions:\n  enforce: false\n")
+    code = main(["--config", str(path), "--mode", "sim"], stdout=io.StringIO())
+    assert code == 0
+    assert seen == {"ignore": False, "enforce": False}
+
+
+def test_live_ignore_sessions_is_refused(tmp_path, monkeypatch, capsys):
+    def fake_connect(config, backend):
+        raise AssertionError("live override must not connect")
+
+    monkeypatch.setattr("eagle.__main__.connect", fake_connect)
+    path = _write(tmp_path, "live", True)
+    code = main(["--config", str(path), "--mode", "live", "--ignore-sessions"])
+    assert code == 1
+    assert "refusing to disable GFEX session enforcement in live mode" in capsys.readouterr().err
+
+
+def test_live_enforce_false_is_refused(tmp_path, monkeypatch, capsys):
+    def fake_connect(config, backend):
+        raise AssertionError("live override must not connect")
+
+    monkeypatch.setattr("eagle.__main__.connect", fake_connect)
+    path = _write(tmp_path, "live", True, extra="sessions:\n  enforce: false\n")
+    code = main(["--config", str(path)])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "refusing to disable GFEX session enforcement in live mode" in err
+
+
+def test_env_live_with_ignore_sessions_is_refused(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("EAGLE_MODE", "live")
+
+    def fake_connect(config, backend):
+        raise AssertionError("live override must not connect")
+
+    monkeypatch.setattr("eagle.__main__.connect", fake_connect)
+    path = _write(tmp_path, "sim", False)
+    code = main(["--config", str(path), "--ignore-sessions"])
+    assert code == 1
+    assert "refusing to disable GFEX session enforcement in live mode" in capsys.readouterr().err

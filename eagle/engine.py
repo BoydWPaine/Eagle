@@ -8,9 +8,11 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from eagle.execution import FILLED, ExecutionError, OrderReport, OrderRequest, PaperExecutor
 from eagle.market import LegQuote
+from eagle.sessions import SessionsConfig, is_open, next_open
 from eagle.storage import Storage, StoredPosition
 from eagle.strategy import (
     CLOSE,
@@ -27,6 +29,10 @@ from eagle.strategy import (
 logger = logging.getLogger(__name__)
 
 Clock = Callable[[], datetime]
+Sleeper = Callable[[float], None]
+
+# Recheck at least this often so a sleep cannot run past the next open.
+IDLE_CHECK_SECONDS = 60.0
 
 
 class Engine:
@@ -39,6 +45,9 @@ class Engine:
         lots: int,
         order_type: str,
         clock: Clock | None = None,
+        sleeper: Sleeper | None = None,
+        sessions: SessionsConfig | None = None,
+        enforce_sessions: bool = True,
     ) -> None:
         if order_type not in ("market", "limit"):
             raise ExecutionError("order_type must be market or limit")
@@ -49,14 +58,41 @@ class Engine:
         self.lots = lots
         self.order_type = order_type
         self.clock = clock or (lambda: datetime.now(UTC))
+        self.sleeper = sleeper or time.sleep
+        self.sessions = sessions if sessions is not None else SessionsConfig()
+        self.enforce_sessions = enforce_sessions
         self.position = storage.open_position()
 
     def run(self, max_polls: int | None = None) -> None:
         polls = 0
         while max_polls is None or polls < max_polls:
+            if self.enforce_sessions:
+                self._wait_until_open()
             hydroxide, carbonate = self.market.poll()
             self.step(hydroxide, carbonate)
             polls += 1
+
+    def _wait_until_open(self) -> None:
+        """Sleep outside a GFEX session. Do not poll, decide, or send orders."""
+        announced: datetime | None = None
+        zone = ZoneInfo(self.sessions.timezone)
+        while True:
+            now = self.clock()
+            if is_open(now, self.sessions):
+                return
+            opens_at = next_open(now, self.sessions)
+            if opens_at != announced:
+                beijing = opens_at.astimezone(zone)
+                local = opens_at.astimezone()
+                logger.info(
+                    "idle outside GFEX session; next open Beijing %s local %s",
+                    beijing.isoformat(timespec="seconds"),
+                    local.isoformat(timespec="seconds"),
+                )
+                announced = opens_at
+            remaining = (opens_at - now.astimezone(UTC)).total_seconds()
+            delay = min(remaining, IDLE_CHECK_SECONDS) if remaining > 0 else IDLE_CHECK_SECONDS
+            self.sleeper(delay)
 
     def step(self, hydroxide: LegQuote, carbonate: LegQuote) -> str:
         if not _price_ok(hydroxide.last_price) or not _price_ok(carbonate.last_price):
@@ -278,7 +314,12 @@ class OfflineFeed:
         )
 
 
-def run_offline_session(config: object, mode: str, max_polls: int | None = None) -> None:
+def run_offline_session(
+    config: object,
+    mode: str,
+    max_polls: int | None = None,
+    ignore_sessions: bool = False,
+) -> None:
     """Run sim or backtest without TqAuth.
 
     `sim` polls until interrupted. `backtest` replays one cycle and returns.
@@ -294,6 +335,7 @@ def run_offline_session(config: object, mode: str, max_polls: int | None = None)
         db_path.parent.mkdir(parents=True, exist_ok=True)
     storage = Storage(db_path)
     try:
+        enforce = bool(config.sessions.enforce) and not ignore_sessions
         engine = Engine(
             storage=storage,
             market=OfflineFeed(
@@ -305,6 +347,8 @@ def run_offline_session(config: object, mode: str, max_polls: int | None = None)
             params=config.strategy_params(),
             lots=config.lots,
             order_type=config.order_type,
+            sessions=config.sessions,
+            enforce_sessions=enforce,
         )
         logger.info(
             "offline %s: no TqAuth hydroxide=%s carbonate=%s db=%s",

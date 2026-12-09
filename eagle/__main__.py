@@ -42,7 +42,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Overrides EAGLE_MODE and the config mode."
         ),
     )
+    parser.add_argument(
+        "--ignore-sessions",
+        action="store_true",
+        help=(
+            "Sim and backtest only: poll and trade outside GFEX sessions. "
+            "Refused when mode is live."
+        ),
+    )
     return parser.parse_args(argv)
+
+
+def session_override_refused(mode: str, enforce: bool, ignore_sessions: bool) -> bool:
+    """Live mode cannot turn GFEX session enforcement off."""
+    return mode == "live" and (ignore_sessions or not enforce)
 
 
 def requested_mode(cli_mode: str | None) -> str | None:
@@ -74,7 +87,7 @@ def main(
             f"offline {mode}: config file not found, using built-in defaults, no TqAuth\n"
         )
         try:
-            run_offline_session(config, mode)
+            run_offline_session(config, mode, ignore_sessions=args.ignore_sessions)
         except KeyboardInterrupt:
             out_stream.write("stopped\n")
         return 0
@@ -83,10 +96,17 @@ def main(
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 1
+    effective = mode if mode in RUN_MODES else config.mode
+    if session_override_refused(effective, config.sessions.enforce, args.ignore_sessions):
+        print(
+            "error: refusing to disable GFEX session enforcement in live mode",
+            file=sys.stderr,
+        )
+        return 1
     if mode in {"sim", "backtest"}:
         out_stream.write(f"offline {mode}: no TqAuth\n")
         try:
-            run_offline_session(config, mode)
+            run_offline_session(config, mode, ignore_sessions=args.ignore_sessions)
         except KeyboardInterrupt:
             out_stream.write("stopped\n")
         return 0
@@ -118,6 +138,8 @@ def main(
             params=config.strategy_params(),
             lots=config.lots,
             order_type=config.order_type,
+            sessions=config.sessions,
+            enforce_sessions=config.sessions.enforce and not args.ignore_sessions,
         )
         logger.info(
             "started backend=%s hydroxide=%s carbonate=%s order_type=%s",
@@ -158,6 +180,7 @@ def _with_mode(config: Config, mode: str) -> Config:
         close_tolerance=config.close_tolerance,
         order_type=config.order_type,
         db_path=config.db_path,
+        sessions=config.sessions,
     )
 
 
