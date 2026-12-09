@@ -36,6 +36,16 @@ def test_plotly_figure_keeps_series():
     assert list(figure.data[0].y) == [4.0, 1.0]
 
 
+def test_tzdata_supplies_shanghai_zone():
+    from zoneinfo import ZoneInfo
+
+    import tzdata
+
+    assert tzdata.__name__ == "tzdata"
+    shanghai = ZoneInfo("Asia/Shanghai")
+    assert shanghai.key == "Asia/Shanghai"
+
+
 def test_dash_app_accepts_a_layout():
     import dash
     from dash import html

@@ -11,7 +11,8 @@
 # Evidence goes to /tmp/eagle-verify/<UTC>/ (override with EAGLE_VERIFY_DIR).
 # The script never writes that evidence inside the repo and never commits it.
 # Steps whose package or file is missing print "not present on this ref".
-# That is not a pass. The process exits 0 only when every check that ran passed.
+# That is not a pass. SKIP is not a pass either. The process exits 0 when no
+# check failed.
 
 set -u
 
@@ -21,6 +22,7 @@ cd "$ROOT" || exit 1
 PASS_N=0
 FAIL_N=0
 ABSENT_N=0
+SKIP_N=0
 INSTALL_OK=0
 PY=""
 EVIDENCE=""
@@ -66,6 +68,11 @@ mark_fail() {
 mark_absent() {
   ABSENT_N=$((ABSENT_N + 1))
   say "not present on this ref: $*"
+}
+
+mark_skip() {
+  SKIP_N=$((SKIP_N + 1))
+  say "SKIP: $*"
 }
 
 select_base_python() {
@@ -178,12 +185,13 @@ finish() {
   say "== Summary =="
   say "passed: ${PASS_N}"
   say "not present on this ref: ${ABSENT_N}"
+  say "skipped: ${SKIP_N}"
   say "failed: ${FAIL_N}"
   if [[ "$FAIL_N" -eq 0 ]]; then
-    say "RESULT: completed with ${PASS_N} passed, ${ABSENT_N} not present on this ref, 0 failed"
+    say "RESULT: completed with ${PASS_N} passed, ${ABSENT_N} not present on this ref, ${SKIP_N} skipped, 0 failed"
     rc=0
   else
-    say "RESULT: failed with ${PASS_N} passed, ${ABSENT_N} not present on this ref, ${FAIL_N} failed"
+    say "RESULT: failed with ${PASS_N} passed, ${ABSENT_N} not present on this ref, ${SKIP_N} skipped, ${FAIL_N} failed"
     rc=1
   fi
   exit "$rc"
@@ -501,8 +509,29 @@ choose_engine_command() {
   return 0
 }
 
+# Names that would carry a TqSdk login. Removed from child processes only.
+collect_cred_unset() {
+  CRED_UNSET=()
+  local key upper
+  while IFS='=' read -r key _; do
+    [[ -z "$key" ]] && continue
+    upper="${key^^}"
+    if [[ "$upper" == TQ_* || "$upper" == TQSDK* ]]; then
+      CRED_UNSET+=("-u" "$key")
+    fi
+  done < <(env)
+}
+
+meta_get() {
+  local key="$1"
+  local file="$2"
+  local line
+  line="$(grep -E "^${key}=" "$file" 2>/dev/null | head -n 1 || true)"
+  printf '%s\n' "${line#*=}"
+}
+
 start_engine() {
-  local log pid rc cred_unset key upper alive wait_s _i counts ticks trades
+  local log pid rc alive wait_s _i counts ticks trades
   # eagle/dashboard alone makes eagle/ exist, but python -m eagle needs this file.
   if [[ ! -f "$ROOT/eagle/__main__.py" ]]; then
     mark_absent "python -m eagle --help (no eagle/__main__.py)"
@@ -536,17 +565,19 @@ start_engine() {
     fi
     ENGINE_ARGS+=(--config "$SIM_CONFIG")
   fi
+  # This process is the trade-history sim. --ignore-sessions keeps it polling
+  # outside the GFEX session so the row counts do not depend on the clock.
+  # The session-idle check below starts a separate process without this flag.
+  if grep -q -F -- '--ignore-sessions' "$EVIDENCE/eagle-help.txt"; then
+    ENGINE_ARGS+=(--ignore-sessions)
+  else
+    mark_fail "eagle --help does not document --ignore-sessions; refusing to start a sim that idles on the GFEX clock"
+    return 0
+  fi
   log="$EVIDENCE/engine.log"
-  cred_unset=()
-  while IFS='=' read -r key _; do
-    [[ -z "$key" ]] && continue
-    upper="${key^^}"
-    if [[ "$upper" == TQ_* || "$upper" == TQSDK* ]]; then
-      cred_unset+=("-u" "$key")
-    fi
-  done < <(env)
+  collect_cred_unset
   say "starting: python -m eagle ${ENGINE_ARGS[*]:-} (EAGLE_MODE=${EAGLE_RUN_MODE})"
-  env "${cred_unset[@]}" \
+  env "${CRED_UNSET[@]}" \
     EAGLE_MODE="$EAGLE_RUN_MODE" \
     setsid "$PY" -m eagle "${ENGINE_ARGS[@]}" >"$log" 2>&1 &
   pid=$!
@@ -868,6 +899,455 @@ drive_trade_history() {
   fi
 }
 
+# Read config.example.yaml, blank credentials, and point storage at the
+# evidence directory. When the clock is inside a GFEX session, or the next
+# open is inside 90s, move the instant outside using sessions.weekdays (or
+# sessions.sessions if weekdays is absent). Those fields are the hook the
+# engine already exposes. There is no clock env var.
+prepare_session_config() {
+  SESSION_CONFIG="$EVIDENCE/session-idle.config.yaml"
+  SESSION_DB="$EVIDENCE/session-idle.sqlite3"
+  SESSION_META="$EVIDENCE/session-idle.meta"
+  if ! "$PY" - "$ROOT/config.example.yaml" "$SESSION_CONFIG" "$SESSION_DB" "$ROOT" "$SESSION_META" \
+    >"$EVIDENCE/session-config.out" 2>"$EVIDENCE/session-config.err" <<'PY'
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import yaml
+
+from eagle.sessions import WEEKDAYS, SessionsConfig, is_open, next_open
+
+src, dest, db_path, root, meta_path = sys.argv[1:]
+source = Path(src)
+target = Path(dest)
+repo = Path(root).resolve()
+database = Path(db_path)
+meta = Path(meta_path)
+
+# Stay outside the next open for longer than the idle process is allowed to run.
+MARGIN_S = 90
+
+for path in (target, database, meta):
+    resolved = path.resolve()
+    if resolved == repo or repo in resolved.parents:
+        raise SystemExit("refusing to write session evidence inside the repo")
+if not source.is_file():
+    raise SystemExit("config.example.yaml is missing")
+try:
+    data = yaml.safe_load(source.read_text(encoding="utf-8"))
+except yaml.YAMLError:
+    raise SystemExit("config.example.yaml is not valid YAML") from None
+if not isinstance(data, dict):
+    raise SystemExit("config.example.yaml root is not a mapping")
+
+CREDENTIAL_KEYS = {
+    "user",
+    "username",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "account",
+    "account_id",
+    "broker_id",
+}
+BLANK = "blank"
+
+
+def blank_credentials(node):
+    if isinstance(node, dict):
+        for key in list(node):
+            if str(key).lower() in CREDENTIAL_KEYS:
+                node[key] = BLANK
+            else:
+                blank_credentials(node[key])
+    elif isinstance(node, list):
+        for item in node:
+            blank_credentials(item)
+
+
+def credential_fields_blank(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if str(key).lower() in CREDENTIAL_KEYS:
+                if value != BLANK:
+                    raise SystemExit("a credential field was not blanked")
+            else:
+                credential_fields_blank(value)
+    elif isinstance(node, list):
+        for item in node:
+            credential_fields_blank(item)
+
+
+def window_text(cfg):
+    return ",".join(
+        f"{window.start.strftime('%H:%M:%S')}-{window.end.strftime('%H:%M:%S')}"
+        for window in cfg.sessions
+    )
+
+
+def as_dict(cfg):
+    return {
+        "enforce": True,
+        "timezone": cfg.timezone,
+        "weekdays": [str(day) for day in cfg.weekdays],
+        "sessions": [
+            {
+                "start": window.start.strftime("%H:%M:%S"),
+                "end": window.end.strftime("%H:%M:%S"),
+            }
+            for window in cfg.sessions
+        ],
+    }
+
+
+def upcoming(cfg, now):
+    try:
+        return next_open(now, cfg)
+    except ValueError:
+        return None
+
+
+def closed_enough(cfg, now):
+    if is_open(now, cfg):
+        return False
+    opens_at = upcoming(cfg, now)
+    if opens_at is None:
+        return False
+    return (opens_at - now).total_seconds() >= MARGIN_S
+
+
+def far_window(moment):
+    """One-second window about three hours ahead, so now is outside it."""
+    start_dt = (moment + timedelta(hours=3)).replace(microsecond=0)
+    end_dt = start_dt + timedelta(seconds=1)
+    if end_dt.date() != start_dt.date():
+        start_dt = start_dt - timedelta(seconds=1)
+        end_dt = start_dt + timedelta(seconds=1)
+    return (
+        start_dt.time().strftime("%H:%M:%S"),
+        end_dt.time().strftime("%H:%M:%S"),
+    )
+
+
+blank_credentials(data)
+data["mode"] = "sim"
+data["live_trading_confirmed"] = False
+storage = data.get("storage")
+if not isinstance(storage, dict):
+    storage = {}
+    data["storage"] = storage
+storage["db_path"] = db_path
+
+raw_sessions = data.get("sessions", None)
+try:
+    base = SessionsConfig() if raw_sessions is None else SessionsConfig.model_validate(raw_sessions)
+except Exception as exc:
+    raise SystemExit(f"sessions block is invalid: {exc}") from None
+
+defaults = SessionsConfig()
+defaults_match = (
+    base.timezone == defaults.timezone
+    and list(base.weekdays) == list(defaults.weekdays)
+    and [(window.start, window.end) for window in base.sessions]
+    == [(window.start, window.end) for window in defaults.sessions]
+)
+
+data["sessions"] = as_dict(base)
+cfg = SessionsConfig.model_validate(data["sessions"])
+now = datetime.now(UTC)
+zone = ZoneInfo(cfg.timezone)
+session_local = now.astimezone(zone)
+beijing = now.astimezone(ZoneInfo("Asia/Shanghai"))
+was_inside = is_open(now, cfg)
+opens_at = upcoming(cfg, now)
+was_soon = opens_at is not None and (opens_at - now).total_seconds() < MARGIN_S
+hook = "none"
+action = "run"
+reason = "none"
+fields = set(SessionsConfig.model_fields)
+
+if was_inside or was_soon:
+    forced = None
+    hook_name = "none"
+    if "weekdays" in fields:
+        other = WEEKDAYS[(session_local.weekday() + 1) % 7]
+        data["sessions"]["weekdays"] = [other]
+        trial = SessionsConfig.model_validate(data["sessions"])
+        if closed_enough(trial, now):
+            forced = trial
+            hook_name = f"sessions.weekdays=[{other}]"
+    if forced is None and "sessions" in fields:
+        start, end = far_window(session_local)
+        data["sessions"]["sessions"] = [{"start": start, "end": end}]
+        if "weekdays" in fields:
+            data["sessions"]["weekdays"] = list(WEEKDAYS)
+        trial = SessionsConfig.model_validate(data["sessions"])
+        if closed_enough(trial, now):
+            forced = trial
+            hook_name = f"sessions.sessions=[{start}-{end}]"
+    if forced is None:
+        data["sessions"] = as_dict(base)
+        cfg = SessionsConfig.model_validate(data["sessions"])
+        if "weekdays" in fields or "sessions" in fields:
+            action = "fail"
+            reason = "session_hook_did_not_close_the_instant"
+        else:
+            action = "skip"
+            reason = "no_weekdays_or_sessions_field"
+    else:
+        cfg = forced
+        hook = hook_name
+        data["sessions"] = as_dict(cfg)
+
+if action == "run":
+    data["sessions"] = as_dict(cfg)
+    cfg = SessionsConfig.model_validate(data["sessions"])
+    if not closed_enough(cfg, now):
+        action = "fail"
+        reason = "instant_still_inside_session"
+
+target.write_text(
+    yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+    encoding="utf-8",
+)
+written = target.read_text(encoding="utf-8")
+if any(marker in written for marker in ("YOUR_TQSDK", "YOUR_BROKER")):
+    target.unlink(missing_ok=True)
+    raise SystemExit("refusing to keep session config; example credential text remained")
+reloaded = yaml.safe_load(written)
+if not isinstance(reloaded, dict) or reloaded.get("mode") != "sim":
+    target.unlink(missing_ok=True)
+    raise SystemExit("mode was not set to sim")
+if reloaded.get("live_trading_confirmed") is not False:
+    target.unlink(missing_ok=True)
+    raise SystemExit("live_trading_confirmed was not set to false")
+got = (reloaded.get("storage") or {}).get("db_path")
+if got != db_path:
+    target.unlink(missing_ok=True)
+    raise SystemExit("storage.db_path was not pointed at the evidence directory")
+credential_fields_blank(reloaded)
+try:
+    reloaded_cfg = SessionsConfig.model_validate(reloaded.get("sessions"))
+except Exception as exc:
+    target.unlink(missing_ok=True)
+    raise SystemExit(f"written sessions block is invalid: {exc}") from None
+if reloaded_cfg.enforce is not True:
+    target.unlink(missing_ok=True)
+    raise SystemExit("sessions.enforce was not true")
+if action == "run" and not closed_enough(reloaded_cfg, now):
+    action = "fail"
+    reason = "reloaded_config_not_outside_session"
+    cfg = reloaded_cfg
+else:
+    cfg = reloaded_cfg
+
+opens_at = upcoming(cfg, now)
+if opens_at is None:
+    next_text = "unknown"
+else:
+    next_text = opens_at.astimezone(zone).isoformat(timespec="seconds")
+lines = [
+    f"action={action}",
+    f"beijing={beijing.isoformat(timespec='seconds')}",
+    f"weekday={WEEKDAYS[session_local.weekday()]}",
+    f"inside={'yes' if was_inside else 'no'}",
+    f"soon={'yes' if was_soon else 'no'}",
+    f"hook={hook}",
+    f"windows={window_text(cfg)}",
+    f"next_open={next_text}",
+    f"timezone={cfg.timezone}",
+    f"reason={reason}",
+    f"margin_s={MARGIN_S}",
+    f"code_windows={window_text(defaults)}",
+    f"code_weekdays={','.join(str(day) for day in defaults.weekdays)}",
+    f"defaults_match={'yes' if defaults_match else 'no'}",
+]
+meta.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+  then
+    say "----- session config -----"
+    if [[ -f "$EVIDENCE/session-config.err" ]]; then
+      tee -a "$LOG" <"$EVIDENCE/session-config.err"
+    fi
+    return 1
+  fi
+  if [[ ! -f "$SESSION_META" || ! -f "$SESSION_CONFIG" ]]; then
+    say "session config writer exited 0 without the expected files"
+    return 1
+  fi
+  return 0
+}
+
+session_clock_line() {
+  local meta="$EVIDENCE/session-idle.meta"
+  printf '%s\n' "Beijing $(meta_get beijing "$meta") ($(meta_get weekday "$meta")) timezone=$(meta_get timezone "$meta") inside=$(meta_get inside "$meta") soon=$(meta_get soon "$meta") hook=$(meta_get hook "$meta") next_open=$(meta_get next_open "$meta") code_windows=$(meta_get code_windows "$meta") code_weekdays=$(meta_get code_weekdays "$meta") config_windows=$(meta_get windows "$meta") defaults_match=$(meta_get defaults_match "$meta") margin_s=$(meta_get margin_s "$meta")"
+}
+
+drive_session_idle() {
+  local log pid seen _i counts ticks trades traceback arg idle_line
+  local -a idle_cmd
+  if ! command -v setsid >/dev/null 2>&1; then
+    mark_fail "setsid is not available; refusing to start the session-idle engine"
+    return 0
+  fi
+  log="$EVIDENCE/session-idle.log"
+  idle_cmd=("$PY" -u -m eagle --config "$SESSION_CONFIG" --mode sim)
+  for arg in "${idle_cmd[@]}"; do
+    if [[ "$arg" == "--ignore-sessions" ]]; then
+      mark_fail "session idle command included --ignore-sessions"
+      return 0
+    fi
+  done
+  collect_cred_unset
+  say "session clock: $(session_clock_line)"
+  say "starting: ${idle_cmd[*]} (sessions.enforce true, no --ignore-sessions)"
+  env "${CRED_UNSET[@]}" \
+    EAGLE_MODE=sim \
+    setsid "${idle_cmd[@]}" >"$log" 2>&1 &
+  pid=$!
+  printf '%s\n' "$pid" >"$EVIDENCE/session-idle.pid"
+  printf '%s\n' "$pid" >>"$PIDFILE"
+  seen=0
+  # Shorter than prepare_session_config's 90s margin, so a real outside-hours
+  # run cannot reach the next open before it is killed.
+  for _i in $(seq 1 15); do
+    if grep -q -F "idle outside GFEX session" "$log" 2>/dev/null; then
+      seen=1
+      break
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
+    if grep -q 'Traceback' "$log" 2>/dev/null; then
+      break
+    fi
+    sleep 1
+  done
+  stop_recorded_pids "$EVIDENCE/session-idle.pid"
+  traceback=0
+  if grep -q 'Traceback' "$log" 2>/dev/null; then
+    traceback=1
+  fi
+  counts="$(query_counts "$SESSION_DB" 2>>"$LOG" || true)"
+  ticks="${counts%% *}"
+  trades="${counts#* }"
+  trades="${trades%% *}"
+  say "session idle ticks=${ticks} trades=${trades} idle_log=${seen}"
+  if [[ "$seen" -eq 1 && "$traceback" -eq 0 && "$ticks" == "0" && "$trades" == "0" ]]; then
+    idle_line="$(grep -F "idle outside GFEX session" "$log" | head -n 1 || true)"
+    say "session idle log: ${idle_line}"
+    mark_pass "session idle outside GFEX session: $(session_clock_line); enforcement on; log contains \"idle outside GFEX session\"; ticks=0"
+    return 0
+  fi
+  say "----- session-idle.log -----"
+  if [[ -f "$log" ]]; then
+    tail -n 40 "$log" | tee -a "$LOG"
+  fi
+  mark_fail "session idle outside GFEX session: $(session_clock_line); seen_idle=${seen}; traceback=${traceback}; ticks=${ticks}; trades=${trades}"
+}
+
+drive_session_live() {
+  local log rc start_s end_s elapsed refusal
+  local -a live_cmd
+  log="$EVIDENCE/session-live.log"
+  refusal="error: refusing to disable GFEX session enforcement in live mode"
+  live_cmd=("$PY" -u -m eagle --config "$SESSION_CONFIG" --mode live --ignore-sessions)
+  collect_cred_unset
+  say "starting: ${live_cmd[*]}"
+  start_s="$(date +%s)"
+  env "${CRED_UNSET[@]}" -u EAGLE_MODE \
+    timeout 15 "${live_cmd[@]}" >"$log" 2>&1
+  rc=$?
+  end_s="$(date +%s)"
+  elapsed=$((end_s - start_s))
+  say "session live exit=${rc} elapsed=${elapsed}s"
+  if [[ -f "$log" ]]; then
+    say "session live log: $(tr -d '\r' <"$log" | head -n 5)"
+  fi
+  if [[ "$rc" -eq 1 ]] \
+    && grep -q -F -x -- "$refusal" "$log" \
+    && ! grep -q -F 'Using TqSim' "$log" \
+    && ! grep -q -F 'Live trading confirmed' "$log" \
+    && ! grep -q -F 'failed to connect' "$log" \
+    && ! grep -q 'Traceback' "$log"; then
+    mark_pass "live --ignore-sessions refused before connect: exit ${rc}; log contains \"${refusal}\"; elapsed ${elapsed}s"
+    return 0
+  fi
+  if [[ "$rc" -eq 124 ]]; then
+    mark_fail "live --ignore-sessions refusal timed out after 15s (exit ${rc}); the process did not refuse before the timeout"
+    return 0
+  fi
+  mark_fail "live --ignore-sessions refusal: exit ${rc}; expected exit 1 and \"${refusal}\" before connect (elapsed ${elapsed}s)"
+}
+
+drive_session_gating() {
+  local -a missing
+  local action
+  missing=()
+  say "== Session gating =="
+  if [[ ! -f "$ROOT/eagle/__main__.py" ]]; then
+    missing+=("eagle/__main__.py")
+  fi
+  if [[ ! -f "$ROOT/eagle/sessions.py" ]]; then
+    missing+=("eagle/sessions.py")
+  fi
+  if [[ ! -f "$ROOT/config.example.yaml" ]]; then
+    missing+=("config.example.yaml")
+  fi
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    mark_absent "session idle outside GFEX session (missing ${missing[*]})"
+    mark_absent "live --ignore-sessions refusal (missing ${missing[*]})"
+    return 0
+  fi
+  if [[ -z "${PY:-}" || "${INSTALL_OK:-0}" -ne 1 ]]; then
+    mark_fail "session idle outside GFEX session did not run because install failed"
+    mark_fail "live --ignore-sessions refusal did not run because install failed"
+    return 0
+  fi
+  if [[ ! -f "$EVIDENCE/eagle-help.txt" ]]; then
+    if ! "$PY" -m eagle --help >"$EVIDENCE/eagle-help.txt" 2>&1; then
+      mark_fail "session gating: python -m eagle --help exited nonzero"
+      return 0
+    fi
+  fi
+  if ! grep -q -F -- '--ignore-sessions' "$EVIDENCE/eagle-help.txt"; then
+    mark_fail "session idle outside GFEX session: eagle --help does not document --ignore-sessions"
+    mark_fail "live --ignore-sessions refusal: eagle --help does not document --ignore-sessions"
+    return 0
+  fi
+  if ! command -v timeout >/dev/null 2>&1; then
+    mark_fail "timeout is not available; refusing to run the live session check without a bound"
+    return 0
+  fi
+  if ! prepare_session_config; then
+    mark_fail "session idle outside GFEX session: could not write the temp config"
+    mark_fail "live --ignore-sessions refusal: could not write the temp config"
+    return 0
+  fi
+  action="$(meta_get action "$SESSION_META")"
+  say "session clock: $(session_clock_line)"
+  case "$action" in
+    run)
+      drive_session_idle
+      ;;
+    skip)
+      mark_skip "session idle outside GFEX session: $(session_clock_line); reason=$(meta_get reason "$SESSION_META"). SessionsConfig has no weekdays or sessions field to force a closed instant, and the clock is inside a session or within $(meta_get margin_s "$SESSION_META")s of the next open. Not a pass."
+      ;;
+    fail)
+      mark_fail "session idle outside GFEX session: $(session_clock_line); reason=$(meta_get reason "$SESSION_META")"
+      ;;
+    *)
+      mark_fail "session idle outside GFEX session: meta action=${action:-<empty>}"
+      ;;
+  esac
+  drive_session_live
+}
+
 drive_config() {
   if [[ -f "$ROOT/config.example.yaml" ]]; then
     mark_pass "config template is on this ref (doctor parsed keys only; local config.yaml is not committed)"
@@ -960,6 +1440,7 @@ run_all() {
   fi
   drive_dashboard
   drive_trade_history
+  drive_session_gating
   drive_config
   evidence_section
   cleanup_processes
@@ -999,6 +1480,7 @@ main() {
       fi
       drive_dashboard
       drive_trade_history
+      drive_session_gating
       drive_config
       evidence_section
       finish

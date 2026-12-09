@@ -29,7 +29,7 @@ sqlite3 path/to/history.db ".tables"
 What the harness does:
 
 - If `eagle/__main__.py` or `config.example.yaml` is missing, it prints `not present on this ref` and does not search the checkout for a database. A fixture such as `eagle/dashboard/fixtures/seed.db` is not this step.
-- If both files exist, Launch has written `<evidence>/sim.config.yaml` and started `python -m eagle --config <evidence>/sim.config.yaml --mode sim`. Drive stops that pid, then opens `<evidence>/eagle.sqlite3` with Python's stdlib `sqlite3` and counts `ticks` and `trades`.
+- If both files exist, Launch has written `<evidence>/sim.config.yaml` and started `python -m eagle --config <evidence>/sim.config.yaml --mode sim --ignore-sessions`. Drive stops that pid, then opens `<evidence>/eagle.sqlite3` with Python's stdlib `sqlite3` and counts `ticks` and `trades`. The flag is what lets this count succeed outside GFEX hours.
 - It prints both counts. `PASS` only when both are greater than zero. A missing file, a missing table, or a zero count is a `FAIL`. The failure names `market.poll_interval_seconds` and the offline quote ratios `0.80`, `0.88`, `0.90`, `0.90`. The first quote opens when it is below `lce.open_low` (the example `0.85` opens on `0.80`) after one poll sleep. Thresholds that contain every quote never write a trade. The harness does not lower the poll interval, change `lce` thresholds, or insert rows.
 - It does not print row values. Those can contain account identifiers. The temp config's credential fields are `blank`.
 

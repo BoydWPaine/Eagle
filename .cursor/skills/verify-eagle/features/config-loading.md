@@ -41,5 +41,5 @@ What the harness does:
 - `config.yaml` matches the ignore rule. `config.example.yaml` must remain committable. The ignore file keeps an explicit `!config.example.yaml` exception.
 - The scaffold ref does not contain `config.example.yaml` yet. That is the backend lane's file. Report it as not present on this ref.
 - Do not load `.env` into the shell and then echo it. Doctor and Drive do not print environment values.
-- Live mode is not a verification path. The harness strips `TQ_*` and `TQSDK*` from the engine process even if the parent shell has them.
+- The harness does not open a live trading connection. The session-gating check runs `--mode live --ignore-sessions` and requires the refusal before connect. The harness strips `TQ_*` and `TQSDK*` from the engine process even if the parent shell has them.
 - Pydantic in this repo is v2 (`pydantic>=2`). Validation helpers that call the v1 `parse_obj` API are the wrong generation; the smoke test uses `model_validate` and `model_dump`.
