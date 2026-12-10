@@ -1,10 +1,15 @@
-"""Chart markers and LCE threshold lines."""
+"""Chart markers, LCE threshold lines, index axis, and Beijing hover text."""
 
 from __future__ import annotations
 
-import pandas as pd
+import os
+import time
+from datetime import datetime, timedelta
 
-from eagle.dashboard.figures import carbonate_figure, hydroxide_figure, lce_figure
+import pandas as pd
+import pytest
+
+from eagle.dashboard.figures import carbonate_figure, format_beijing, hydroxide_figure, lce_figure
 
 
 def _frames() -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -84,6 +89,110 @@ def test_lce_threshold_lines_only_on_lce_chart() -> None:
     assert "open_high" in text
 
 
+def test_beijing_hover_label_ignores_local_timezone(monkeypatch: pytest.MonkeyPatch) -> None:
+    previous = os.environ.get("TZ")
+    monkeypatch.setenv("TZ", "America/Moncton")
+    time.tzset()
+    try:
+        crossed = "2026-12-11 02:30:00 Beijing (UTC+8)"
+        assert format_beijing("2026-12-10T18:30:00Z") == crossed
+        assert format_beijing("2026-12-10T18:30:00+00:00") == crossed
+        # Stored text with no offset is UTC, the same rule as an engine instant.
+        assert format_beijing("2026-12-10T18:30:00") == crossed
+        assert format_beijing("2026-12-10T06:59:55Z") == "2026-12-10 14:59:55 Beijing (UTC+8)"
+
+        local = datetime.fromisoformat("2026-12-10T18:30:00+00:00").astimezone()
+        assert local.utcoffset() != timedelta(hours=8)
+
+        ticks = pd.DataFrame(
+            {
+                "ts": ["2026-12-10T18:30:00Z"],
+                "hydroxide_price": [73000.0],
+                "carbonate_price": [76000.0],
+                "lce": [0.96],
+            }
+        )
+        trades = pd.DataFrame(
+            columns=["ts", "event", "side", "hydroxide_price", "carbonate_price", "lce"]
+        )
+        fig = hydroxide_figure(ticks, trades)
+        line = _line(fig)
+        assert list(line.customdata) == [crossed]
+        assert list(line.x) == [0]
+        assert "%{customdata}" in line.hovertemplate
+        assert "%{y}" in line.hovertemplate
+        assert "%{x}" not in line.hovertemplate
+    finally:
+        if previous is None:
+            monkeypatch.delenv("TZ", raising=False)
+        else:
+            monkeypatch.setenv("TZ", previous)
+        time.tzset()
+
+
+def test_points_across_session_breaks_share_consecutive_positions() -> None:
+    # Friday 10:14:59, after the 10:15 break, after lunch, Friday close,
+    # then Monday's open (overnight plus the weekend).
+    timestamps = [
+        "2026-03-06T02:14:59Z",
+        "2026-03-06T02:30:01Z",
+        "2026-03-06T03:29:59Z",
+        "2026-03-06T05:30:01Z",
+        "2026-03-06T06:59:59Z",
+        "2026-03-09T01:00:01Z",
+    ]
+    moments = [datetime.fromisoformat(ts) for ts in timestamps]
+    assert (moments[1] - moments[0]).total_seconds() == 15 * 60 + 2
+    assert (moments[3] - moments[2]).total_seconds() == 2 * 3600 + 2
+    assert (moments[5] - moments[4]).total_seconds() > 2 * 24 * 3600
+
+    n = len(timestamps)
+    ticks = pd.DataFrame(
+        {
+            "ts": timestamps,
+            "hydroxide_price": [73000.0 + 10 * i for i in range(n)],
+            "carbonate_price": [76000.0 + 10 * i for i in range(n)],
+            "lce": [0.84, 0.86, 0.90, 0.96, 0.93, 0.88],
+        }
+    )
+    trades = pd.DataFrame(
+        {
+            "ts": [timestamps[0], timestamps[1], timestamps[3], timestamps[5]],
+            "event": ["open", "close", "open", "close"],
+            "side": [
+                "long_hydroxide",
+                "long_hydroxide",
+                "short_hydroxide",
+                "short_hydroxide",
+            ],
+            "hydroxide_price": [73000.0, 73010.0, 73030.0, 73050.0],
+            "carbonate_price": [76000.0, 76010.0, 76030.0, 76050.0],
+            "lce": [0.84, 0.86, 0.96, 0.88],
+        }
+    )
+    charts = {
+        "hydroxide_price": hydroxide_figure(ticks, trades),
+        "carbonate_price": carbonate_figure(ticks, trades),
+        "lce": lce_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95),
+    }
+    labels = [format_beijing(ts) for ts in timestamps]
+    for column, fig in charts.items():
+        line = _line(fig)
+        assert list(line.x) == list(range(n))
+        assert list(line.customdata) == labels
+        assert line.connectgaps is True
+        _assert_hidden_x_axis(fig)
+
+        markers = _markers(fig)
+        assert list(markers["open long_hydroxide"].x) == [0]
+        assert list(markers["open short_hydroxide"].x) == [3]
+        assert list(markers["close"].x) == [1, 5]
+        assert list(markers["open long_hydroxide"].y) == [ticks.iloc[0][column]]
+        assert list(markers["open short_hydroxide"].y) == [ticks.iloc[3][column]]
+        assert list(markers["close"].y) == [ticks.iloc[1][column], ticks.iloc[5][column]]
+        assert list(markers["close"].customdata) == [labels[1], labels[5]]
+
+
 def test_empty_frames_still_draw_thresholds() -> None:
     ticks = pd.DataFrame(columns=["ts", "hydroxide_price", "carbonate_price", "lce"])
     trades = pd.DataFrame(
@@ -92,3 +201,15 @@ def test_empty_frames_still_draw_thresholds() -> None:
     fig = lce_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95)
     assert _markers(fig) == {}
     assert sorted(float(shape.y0) for shape in fig.layout.shapes) == [0.85, 0.90, 0.95]
+    _assert_hidden_x_axis(fig)
+
+
+def _line(fig):
+    return next(trace for trace in fig.data if trace.mode == "lines")
+
+
+def _assert_hidden_x_axis(fig) -> None:
+    axis = fig.to_plotly_json()["layout"]["xaxis"]
+    assert axis["showline"] is False
+    assert axis["showticklabels"] is False
+    assert axis.get("ticks", "") == ""

@@ -10,8 +10,9 @@ from __future__ import annotations
 import argparse
 import math
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from eagle.dashboard.data import DEFAULT_CLOSE_TARGET
 
@@ -159,11 +160,42 @@ def seed_database(db_path: str | Path) -> Path:
     return path
 
 
+# GFEX day session, Beijing time, bounds inclusive. Counts sum to half of
+# ``_N_TICKS`` so Monday 2026-03-02 and Tuesday 2026-03-03 each contribute
+# one session day. The 10:15 break, lunch, and overnight close are omitted.
+_SESSION_WINDOWS = (
+    (time(9, 0, 1), time(10, 14, 59), 4),
+    (time(10, 30, 1), time(11, 29, 59), 13),
+    (time(13, 30, 1), time(14, 59, 59), 19),
+)
+_BEIJING = ZoneInfo("Asia/Shanghai")
+
+
+def _session_instants() -> tuple[datetime, ...]:
+    """Tick clocks inside Beijing sessions, skipping the closed stretches."""
+    per_day = sum(count for _, _, count in _SESSION_WINDOWS)
+    if per_day * 2 != _N_TICKS:
+        raise RuntimeError("session point counts must fill the seed")
+    start = datetime(2026, 3, 2, tzinfo=_BEIJING)
+    instants: list[datetime] = []
+    for day_index in range(2):
+        day = start + timedelta(days=day_index)
+        for open_at, close_at, count in _SESSION_WINDOWS:
+            begin = datetime.combine(day.date(), open_at, tzinfo=_BEIJING)
+            end = datetime.combine(day.date(), close_at, tzinfo=_BEIJING)
+            span = (end - begin).total_seconds()
+            for step in range(count):
+                offset = 0 if count == 1 else round(span * step / (count - 1))
+                instants.append(begin + timedelta(seconds=offset))
+    return tuple(instants)
+
+
+_INSTANTS = _session_instants()
+
+
 def _timestamp(index: int) -> str:
-    # One continuous series crossing midnight, so both dates filter and the
-    # charts are not split by an empty overnight gap.
-    start = datetime(2026, 3, 2, 18, 0, 0)
-    return (start + timedelta(minutes=10 * index)).strftime("%Y-%m-%dT%H:%M:%S")
+    # Engine rows are timezone-aware UTC via ``datetime.isoformat()``.
+    return _INSTANTS[index].astimezone(UTC).isoformat(timespec="seconds")
 
 
 def _tick(index: int) -> dict[str, object]:
