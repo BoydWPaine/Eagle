@@ -46,7 +46,7 @@ dashboard:
 
 ## Seed
 
-`eagle/dashboard/fixtures/seed.db` is a committed demo database. It is one continuous 10-minute series from 2026-03-02 18:00 through 2026-03-03 05:50, with ticks, orders, fills, and trades. Regenerate it with:
+`eagle/dashboard/fixtures/seed.db` is a committed demo database with 72 ticks, plus orders, fills, and trades. Ticks are GFEX Beijing session times on Monday 2026-03-02 and Tuesday 2026-03-03 (36 each day), stored as UTC timestamps (`+00:00`). Each day includes both ends of three windows: 4 ticks from 09:00:01 to 10:14:59, 13 from 10:30:01 to 11:29:59, and 19 from 13:30:01 to 14:59:59. There are no ticks during the 10:15-10:30 break, lunch, or overnight. The first stored timestamp is `2026-03-02T01:00:01+00:00` (Monday 09:00:01 Beijing) and the last is `2026-03-03T06:59:59+00:00` (Tuesday 14:59:59 Beijing). Regenerate it with:
 
 ```bash
 python -m eagle.dashboard.seed --force
@@ -55,6 +55,8 @@ python -m eagle.dashboard.seed --force
 `--db` writes somewhere else. Without `--force`, the command refuses to replace an existing file. `seed_database()` in `eagle.dashboard.seed` is the same writer for tests.
 
 The seed is deterministic. Each tick stores `lce` as `hydroxide_price / carbonate_price`, and the ratio runs from about 0.83 to 0.97. Trade prices are copied from the tick at that timestamp, so chart markers sit on the series. Short hydroxide opens are at or above `open_high` (0.95), the long hydroxide open is at or below `open_low` (0.85), and closes are within 0.002 of `close_target` (0.90). Markers are a green triangle-up for open long hydroxide, a red triangle-down for open short hydroxide, and a black X for close.
+
+How the charts draw this series (index x-axis, hidden axis, Beijing hover) is in `docs/frontend.md`.
 
 ## What the page shows
 
