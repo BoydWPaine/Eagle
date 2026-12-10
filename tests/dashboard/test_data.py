@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -372,6 +373,24 @@ dashboard:
     assert partial.open_low == DEFAULT_OPEN_LOW
     assert partial.close_target == 0.91
     assert partial.open_high == DEFAULT_OPEN_HIGH
+
+
+def test_seed_skips_the_10_15_break_lunch_and_overnight(tmp_path: Path) -> None:
+    ticks = load_ticks(seed_database(tmp_path / "seed.db"))
+    moments = [datetime.fromisoformat(ts) for ts in ticks["ts"]]
+    deltas = [
+        (moments[index + 1] - moments[index]).total_seconds() for index in range(len(moments) - 1)
+    ]
+    # 10:14:59 to 10:30:01 Beijing, once each session day.
+    assert sum(900 <= gap <= 910 for gap in deltas) == 2
+    # 11:29:59 to 13:30:01 Beijing.
+    assert sum(7200 <= gap <= 7210 for gap in deltas) == 2
+    # Monday 14:59:59 to Tuesday 09:00:01 Beijing.
+    assert sum(gap >= 18 * 3600 for gap in deltas) == 1
+    assert all(
+        moment.utcoffset() is not None and moment.utcoffset().total_seconds() == 0
+        for moment in moments
+    )
 
 
 def test_seed_lce_is_price_ratio_and_closes_near_target() -> None:
