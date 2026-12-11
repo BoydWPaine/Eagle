@@ -5,8 +5,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Self
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
 
 from eagle.sessions import SessionsConfig
 from eagle.strategy import StrategyParams
@@ -18,6 +19,99 @@ _PLACEHOLDER_MARKERS = ("YOUR_", "CHANGEME", "PLACEHOLDER")
 
 class ConfigError(ValueError):
     """The config file is missing or invalid."""
+
+
+FEE_MODES = ("fixed", "rate")
+# `eagle.__main__._with_mode` rebuilds Config and copies `sessions` by
+# reference. It does not take new Config fields, so the schedule hangs off
+# this attribute and a live-mode switch keeps it.
+_FEES_ATTR = "_eagle_fees"
+
+
+class InstrumentFees(BaseModel):
+    """One instrument: a single mode for the open and both closes."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    mode: str
+    lot_size: float
+    open: float
+    close_today: float
+    close_overnight: float
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _mode(cls, value: object) -> str:
+        if value not in FEE_MODES:
+            allowed = ", ".join(FEE_MODES)
+            raise ValueError(f"mode must be one of: {allowed}")
+        return str(value)
+
+    @field_validator("lot_size", "open", "close_today", "close_overnight")
+    @classmethod
+    def _finite(cls, value: object) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("must be a finite number")
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("must be a finite number")
+        return number
+
+    @model_validator(mode="after")
+    def _ranges(self) -> Self:
+        if self.lot_size <= 0:
+            raise ValueError("lot_size must be greater than 0")
+        for name in ("open", "close_today", "close_overnight"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must be >= 0")
+        return self
+
+
+class FeesConfig(BaseModel):
+    """Exchange fees for the hydroxide and carbonate legs."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    hydroxide: InstrumentFees
+    carbonate: InstrumentFees
+
+
+def example_fees() -> FeesConfig:
+    """Rates shipped in config.example.yaml. Carbonate is a placeholder."""
+    block = InstrumentFees(
+        mode="rate",
+        lot_size=1,
+        open=0.0004,
+        close_today=0.0,
+        close_overnight=0.0004,
+    )
+    return FeesConfig(hydroxide=block, carbonate=block)
+
+
+def zero_fees() -> FeesConfig:
+    """No charge. Used when an engine is built without a fee schedule."""
+    block = InstrumentFees(
+        mode="fixed",
+        lot_size=1,
+        open=0,
+        close_today=0,
+        close_overnight=0,
+    )
+    return FeesConfig(hydroxide=block, carbonate=block)
+
+
+def attach_fees(sessions: SessionsConfig, fees: FeesConfig) -> SessionsConfig:
+    """Remember `fees` on `sessions` and return the same object."""
+    object.__setattr__(sessions, _FEES_ATTR, fees)
+    return sessions
+
+
+def read_fees(sessions: object) -> FeesConfig:
+    """Fee schedule attached to `sessions`, or zeros when nothing is attached."""
+    found = getattr(sessions, _FEES_ATTR, None)
+    if isinstance(found, FeesConfig):
+        return found
+    return zero_fees()
 
 
 @dataclass(frozen=True)
@@ -51,6 +145,11 @@ class Config:
     db_path: str
     sessions: SessionsConfig
 
+    @property
+    def fees(self) -> FeesConfig:
+        """Per-instrument schedule. Survives the live-mode Config rebuild."""
+        return read_fees(self.sessions)
+
     def strategy_params(self) -> StrategyParams:
         return StrategyParams(
             open_low=self.open_low,
@@ -80,7 +179,7 @@ def offline_config() -> Config:
         close_tolerance=0.002,
         order_type="limit",
         db_path="data/eagle.sqlite3",
-        sessions=SessionsConfig(),
+        sessions=attach_fees(SessionsConfig(), example_fees()),
     )
 
 
@@ -113,6 +212,7 @@ def load_config(path: str | Path) -> Config:
             "storage",
             "dashboard",
             "sessions",
+            "fees",
         },
     )
     # The dashboard reads this file too. Its section is not an engine setting.
@@ -182,7 +282,10 @@ def load_config(path: str | Path) -> Config:
         {"db_path"},
     )
     db_path = _text(_require_key(storage, "db_path", "storage"), "storage.db_path")
-    sessions = _sessions(data.get("sessions", None), "sessions" in data)
+    sessions = attach_fees(
+        _sessions(data.get("sessions", None), "sessions" in data),
+        _load_fees(data),
+    )
     config = Config(
         tqsdk=tqsdk,
         broker=broker,
@@ -203,6 +306,39 @@ def load_config(path: str | Path) -> Config:
     if config.mode == "live" and config.live_trading_confirmed:
         _reject_placeholders(config)
     return config
+
+
+def _load_fees(data: dict[str, object]) -> FeesConfig:
+    if "fees" not in data:
+        raise ConfigError("missing fees")
+    value = data["fees"]
+    if value is None:
+        raise ConfigError("fees must not be null")
+    return _fees(value)
+
+
+def _fees(value: object) -> FeesConfig:
+    if not isinstance(value, dict):
+        raise ConfigError("fees must be a mapping")
+    try:
+        return FeesConfig.model_validate(value)
+    except ValidationError as exc:
+        raise ConfigError(f"fees: {_validation_detail(exc)}") from exc
+
+
+def _validation_detail(exc: ValidationError) -> str:
+    parts: list[str] = []
+    for err in exc.errors():
+        loc = ".".join(str(part) for part in err["loc"])
+        msg = str(err["msg"])
+        if msg.startswith("Value error, "):
+            msg = msg[len("Value error, ") :]
+        if err.get("type") == "extra_forbidden":
+            msg = "unknown key"
+        elif err.get("type") == "missing":
+            msg = "missing"
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    return "; ".join(parts) if parts else str(exc)
 
 
 def _sessions(value: object, present: bool) -> SessionsConfig:

@@ -1,7 +1,14 @@
 """SQLite storage for ticks, orders, fills, and round-trip trades.
 
-Column names and types are a contract. The dashboard reads these tables
-directly. Do not add, rename, or reorder columns.
+Column names and types are a contract. The dashboard reads these tables by
+name. `trades.fees` is the last column (`REAL NOT NULL DEFAULT 0`): the
+exchange fee for that open or close. On startup, a database whose `trades`
+table has no `fees` column is migrated once:
+
+    ALTER TABLE trades ADD COLUMN fees REAL NOT NULL DEFAULT 0
+
+A second startup sees the column and does nothing. Existing rows keep their
+values and get `fees` of 0. Do not reorder the columns in front of `fees`.
 """
 
 from __future__ import annotations
@@ -50,7 +57,8 @@ CREATE TABLE IF NOT EXISTS trades (
     hydroxide_price REAL NOT NULL,
     carbonate_price REAL NOT NULL,
     lce REAL NOT NULL,
-    pnl REAL
+    pnl REAL,
+    fees REAL NOT NULL DEFAULT 0
 );
 """
 
@@ -71,6 +79,8 @@ class StoredPosition:
     hydroxide_price: float
     carbonate_price: float
     lce: float
+    ts: str
+    fees: float
 
 
 class Storage:
@@ -86,6 +96,7 @@ class Storage:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        _ensure_trades_fees(self.conn)
         self.conn.commit()
 
     def close(self) -> None:
@@ -165,6 +176,7 @@ class Storage:
         carbonate_price: float,
         lce: float,
         pnl: float | None,
+        fees: float = 0,
     ) -> int:
         if event not in (OPEN, CLOSE):
             raise StorageError("event must be 'open' or 'close'")
@@ -177,10 +189,10 @@ class Storage:
         cursor = self.conn.execute(
             """
             INSERT INTO trades (
-                ts, event, side, lots, hydroxide_price, carbonate_price, lce, pnl
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ts, event, side, lots, hydroxide_price, carbonate_price, lce, pnl, fees
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (ts, event, side, lots, hydroxide_price, carbonate_price, lce, pnl),
+            (ts, event, side, lots, hydroxide_price, carbonate_price, lce, pnl, fees),
         )
         return int(cursor.lastrowid)
 
@@ -199,7 +211,7 @@ class Storage:
         """Replay the trade log. The newest unmatched open is the position."""
         found: StoredPosition | None = None
         query = """
-            SELECT event, side, lots, hydroxide_price, carbonate_price, lce
+            SELECT event, side, lots, hydroxide_price, carbonate_price, lce, ts, fees
             FROM trades
             ORDER BY id
         """
@@ -213,6 +225,8 @@ class Storage:
                     hydroxide_price=float(row["hydroxide_price"]),
                     carbonate_price=float(row["carbonate_price"]),
                     lce=float(row["lce"]),
+                    ts=row["ts"],
+                    fees=float(row["fees"]),
                 )
                 continue
             if found is None:
@@ -221,3 +235,16 @@ class Storage:
                 raise StorageError("close side does not match the open position")
             found = None
         return found
+
+
+def _ensure_trades_fees(conn: sqlite3.Connection) -> None:
+    """Add `trades.fees` when an older database does not have it.
+
+    `CREATE TABLE IF NOT EXISTS` leaves an existing table unchanged. The
+    column is appended, so it stays last. A second call finds it and returns.
+    """
+    rows = conn.execute("PRAGMA table_info(trades)").fetchall()
+    names = [row["name"] if isinstance(row, sqlite3.Row) else row[1] for row in rows]
+    if not names or "fees" in names:
+        return
+    conn.execute("ALTER TABLE trades ADD COLUMN fees REAL NOT NULL DEFAULT 0")

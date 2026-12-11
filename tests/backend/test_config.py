@@ -62,6 +62,19 @@ lce:
   close_tolerance: {close_tolerance}
 storage:
   db_path: "{db_path}"
+fees:
+  hydroxide:
+    mode: fixed
+    lot_size: 1
+    open: 0
+    close_today: 0
+    close_overnight: 0
+  carbonate:
+    mode: fixed
+    lot_size: 1
+    open: 0
+    close_today: 0
+    close_overnight: 0
 dashboard:
   poll_interval_seconds: 2
   extra_dashboard_key: true
@@ -95,6 +108,16 @@ def test_example_config_loads_with_placeholders():
         ("10:30:01", "11:29:59"),
         ("13:30:01", "14:59:59"),
     ]
+    assert loaded.fees.hydroxide.mode == "rate"
+    assert loaded.fees.hydroxide.lot_size == 1
+    assert loaded.fees.hydroxide.open == 0.0004
+    assert loaded.fees.hydroxide.close_today == 0.0
+    assert loaded.fees.hydroxide.close_overnight == 0.0004
+    assert loaded.fees.carbonate.mode == "rate"
+    assert loaded.fees.carbonate.lot_size == 1
+    assert loaded.fees.carbonate.open == 0.0004
+    assert loaded.fees.carbonate.close_today == 0.0
+    assert loaded.fees.carbonate.close_overnight == 0.0004
 
 
 def test_defaults_fill_optional_keys(tmp_path):
@@ -113,6 +136,19 @@ contracts:
   carbonate_symbol: "GFEX.lc2609"
 storage:
   db_path: "ticks.sqlite3"
+fees:
+  hydroxide:
+    mode: rate
+    lot_size: 1
+    open: 0.0004
+    close_today: 0
+    close_overnight: 0.0004
+  carbonate:
+    mode: rate
+    lot_size: 1
+    open: 0.0004
+    close_today: 0
+    close_overnight: 0.0004
 dashboard:
   poll_interval_seconds: 9
   theme: "dark"
@@ -129,6 +165,8 @@ dashboard:
     assert loaded.sessions.enforce is True
     assert loaded.sessions.timezone == "Asia/Shanghai"
     assert len(loaded.sessions.sessions) == 3
+    assert loaded.fees.hydroxide.mode == "rate"
+    assert loaded.fees.carbonate.close_overnight == 0.0004
 
 
 def test_missing_file():

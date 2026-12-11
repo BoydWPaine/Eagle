@@ -10,7 +10,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from eagle.config import FeesConfig, read_fees
 from eagle.execution import FILLED, ExecutionError, OrderReport, OrderRequest, PaperExecutor
+from eagle.fees import close_fee_kind, net_pnl, spread_fees
 from eagle.market import LegQuote
 from eagle.sessions import SessionsConfig, is_open, next_open
 from eagle.storage import Storage, StoredPosition
@@ -48,6 +50,7 @@ class Engine:
         sleeper: Sleeper | None = None,
         sessions: SessionsConfig | None = None,
         enforce_sessions: bool = True,
+        fees: FeesConfig | None = None,
     ) -> None:
         if order_type not in ("market", "limit"):
             raise ExecutionError("order_type must be market or limit")
@@ -61,6 +64,7 @@ class Engine:
         self.sleeper = sleeper or time.sleep
         self.sessions = sessions if sessions is not None else SessionsConfig()
         self.enforce_sessions = enforce_sessions
+        self.fees = fees if fees is not None else read_fees(self.sessions)
         self.position = storage.open_position()
 
     def run(self, max_polls: int | None = None) -> None:
@@ -220,6 +224,13 @@ class Engine:
         if decision.side is None:
             raise ExecutionError("missing side on a trade decision")
         if decision.action == OPEN:
+            fees = spread_fees(
+                self.fees,
+                OPEN,
+                self.lots,
+                hydroxide.last_price,
+                carbonate.last_price,
+            )
             self.storage.insert_trade(
                 ts=ts,
                 event=OPEN,
@@ -229,6 +240,7 @@ class Engine:
                 carbonate_price=carbonate.last_price,
                 lce=lce,
                 pnl=None,
+                fees=fees,
             )
             return StoredPosition(
                 side=decision.side,
@@ -236,10 +248,20 @@ class Engine:
                 hydroxide_price=hydroxide.last_price,
                 carbonate_price=carbonate.last_price,
                 lce=lce,
+                ts=ts,
+                fees=fees,
             )
         if self.position is None:
             raise ExecutionError("close requested with no open position")
-        pnl = trade_pnl(
+        kind = close_fee_kind(datetime.fromisoformat(self.position.ts), datetime.fromisoformat(ts))
+        close_fees = spread_fees(
+            self.fees,
+            kind,
+            self.position.lots,
+            hydroxide.last_price,
+            carbonate.last_price,
+        )
+        gross = trade_pnl(
             self.position.side,
             self.position.lots,
             self.position.hydroxide_price,
@@ -255,7 +277,8 @@ class Engine:
             hydroxide_price=hydroxide.last_price,
             carbonate_price=carbonate.last_price,
             lce=lce,
-            pnl=pnl,
+            pnl=net_pnl(gross, self.position.fees, close_fees),
+            fees=close_fees,
         )
         return None
 
@@ -349,6 +372,7 @@ def run_offline_session(
             order_type=config.order_type,
             sessions=config.sessions,
             enforce_sessions=enforce,
+            fees=config.fees,
         )
         logger.info(
             "offline %s: no TqAuth hydroxide=%s carbonate=%s db=%s",

@@ -74,6 +74,19 @@ contracts:
   carbonate_symbol: "GFEX.lc2609"
 storage:
   db_path: "{tmp_path / "eagle.sqlite3"}"
+fees:
+  hydroxide:
+    mode: fixed
+    lot_size: 1
+    open: 0
+    close_today: 0
+    close_overnight: 0
+  carbonate:
+    mode: fixed
+    lot_size: 1
+    open: 0
+    close_today: 0
+    close_overnight: 0
 dashboard:
   poll_interval_seconds: 3
 """,

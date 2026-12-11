@@ -96,16 +96,76 @@ config has since changed.
 close is the opposite. Offsets are `OPEN` and `CLOSE`. GFEX does not use
 `CLOSETODAY`.
 
-Open trade PnL is null. Close PnL is in CNY, with no fees and no slippage:
+Open trade PnL is null. Close PnL stored on the row is net of fees.
+Gross spread PnL, in CNY and with no slippage, is:
 
 ```text
 long:  ((exit_h - entry_h) + (entry_c - exit_c)) * lots
 short: ((entry_h - exit_h) + (exit_c - entry_c)) * lots
+net:   gross - open fees - close fees
 ```
 
 Entry and exit prices on the trade row are the last prices that produced
 the signal. `fills` stores the execution prices separately. On the paper
-executor those two prices match. A live fill can differ.
+executor those two prices match. A live fill can differ. Fee amounts use
+those same trade-row prices. See Trading fees.
+
+## Trading fees
+
+`fees` is required. It is keyed by instrument, `hydroxide` and `carbonate`.
+Each instrument has one `mode` for the open and both closes:
+
+| Key | Meaning |
+| --- | --- |
+| `mode` | `fixed` or `rate` |
+| `lot_size` | Contract multiplier. Must be greater than 0. Used by `rate`. |
+| `open` | Charged when the spread opens |
+| `close_today` | Charged when the close falls on the same Beijing date as the open |
+| `close_overnight` | Charged on any other close |
+
+`fixed` values are CNY per lot. `rate` values are rates. An unknown mode, a
+negative value, a missing key, and a `lot_size` that is not greater than 0
+are rejected before the engine connects. `config.example.yaml` uses `rate`
+with `open` 0.0004, `close_today` 0.0, `close_overnight` 0.0004, and
+`lot_size` 1 on both legs. The carbonate block is a placeholder until the
+GFEX LC schedule is confirmed.
+
+Per leg, at that event's prices:
+
+```text
+fixed: lots * fee_per_lot
+rate:  lots * price * lot_size * rate
+```
+
+`lot_size` is not used in `fixed` mode. The trade fee is the sum of the two
+legs. Prices are the hydroxide and carbonate prices stored on that trade
+row. The two instruments may use different modes.
+
+Same-day means the close's Beijing calendar date equals the open's.
+Timestamps are timezone-aware UTC instants. The date is `Asia/Shanghai`,
+through the same conversion `eagle/sessions.py` uses for the session clock.
+A naive timestamp is rejected. 15:59 UTC and 16:01 UTC on the same UTC day
+are different Beijing dates (23:59, then 00:01 the next morning), so that
+close pays `close_overnight`. The reverse pair, 16:01 UTC then 15:59 UTC
+the next UTC day, is one Beijing date and pays `close_today`.
+
+The open row stores its open fees and a null pnl. The close row stores its
+close fees. Its pnl is `gross - open fees - close fees`. Open fees are the
+amount stored on the open row, not a recompute from a later config.
+
+### Migration
+
+`trades.fees` is `REAL NOT NULL DEFAULT 0` and it is the last column. New
+databases create it with the table. An existing database is migrated on
+startup when the column is missing:
+
+```sql
+ALTER TABLE trades ADD COLUMN fees REAL NOT NULL DEFAULT 0;
+```
+
+Running that check twice does nothing the second time. Existing rows keep
+their values. Their `fees` is 0, and a close pnl already stored is left as
+it was.
 
 ## Orders
 
@@ -184,7 +244,9 @@ The engine does not read `dashboard`. That section may contain
 
 Required keys are `tqsdk.user`, `tqsdk.password`, `broker.broker_id`,
 `broker.account_id`, `broker.password`, `contracts.hydroxide_symbol`,
-`contracts.carbonate_symbol`, and `storage.db_path`.
+`contracts.carbonate_symbol`, `storage.db_path`, and `fees` (both
+instruments, each with `mode`, `lot_size`, `open`, `close_today`, and
+`close_overnight`). See Trading fees.
 
 | Key | Default |
 | --- | --- |
@@ -268,7 +330,8 @@ CREATE TABLE trades (
     hydroxide_price REAL NOT NULL,
     carbonate_price REAL NOT NULL,
     lce REAL NOT NULL,
-    pnl REAL
+    pnl REAL,
+    fees REAL NOT NULL DEFAULT 0
 );
 ```
 
@@ -282,9 +345,12 @@ symbols. `orders.symbol` is the tradable month when the config uses a
 or `working`. `orders.price` is null for a market order. `trades.pnl` is
 null for `open` and required for `close`. `trades.event` is `open` or
 `close`. `trades.side` is `long_hydroxide` or `short_hydroxide`.
+`trades.fees` is the fee for that row's event. It is the last column.
+Older files gain it on startup; see Trading fees.
 
-There is no extra id column on `ticks`. Do not add columns; the dashboard
-reads this shape.
+There is no extra id column on `ticks`. The dashboard selects trade columns
+by name through `pnl`, so the extra `fees` column does not change that
+read. Do not reorder the columns in front of `fees`.
 
 ## Layout
 
@@ -292,7 +358,8 @@ reads this shape.
 | --- | --- |
 | `eagle/__main__.py` | CLI |
 | `eagle/config.py` | YAML load and validation |
-| `eagle/strategy.py` | LCE, state machine, leg orders, PnL. No TqSdk |
+| `eagle/strategy.py` | LCE, state machine, leg orders, gross PnL. No TqSdk |
+| `eagle/fees.py` | Per-leg fees, Beijing same-day close, net PnL. No TqSdk |
 | `eagle/execution.py` | Live guard, paper fills, TqSdk orders |
 | `eagle/market.py` | Tradable-symbol rule and TqSdk quotes |
 | `eagle/engine.py` | One poll wired to storage, idle outside GFEX sessions |
