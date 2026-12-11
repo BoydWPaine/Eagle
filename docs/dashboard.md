@@ -56,6 +56,8 @@ python -m eagle.dashboard.seed --force
 
 The seed is deterministic. Each tick stores `lce` as `hydroxide_price / carbonate_price`, and the ratio runs from about 0.83 to 0.97. Trade prices are copied from the tick at that timestamp, so chart markers sit on the series. Short hydroxide opens are at or above `open_high` (0.95), the long hydroxide open is at or below `open_low` (0.85), and closes are within 0.002 of `close_target` (0.90). Markers are a green triangle-up for open long hydroxide, a red triangle-down for open short hydroxide, and a black X for close.
 
+Trade `fees` use the example rate schedule from `eagle.config.example_fees` (both legs: `rate`, `lot_size` 1, `open` 0.0004, `close_today` 0, `close_overnight` 0.0004), computed with `eagle.fees.spread_fees`. The long hydroxide spread opens on Monday and closes on Tuesday, so that close pays the overnight rate. Same-day closes pay `close_today`, which is 0 on this schedule. Close `pnl` is net of the open fee and the close fee (`eagle.strategy.trade_pnl` and `eagle.fees.net_pnl`). Open `pnl` is null. The dashboard fixture config does not need a `fees` block: the page does not read one, and the seed calls `example_fees()` directly.
+
 How the charts draw this series (index x-axis, hidden axis, Beijing hover) is in `docs/frontend.md`.
 
 ## What the page shows
@@ -64,8 +66,10 @@ How the charts draw this series (index x-axis, hidden axis, Beijing hover) is in
 * The LCE chart has dashed lines at `open_low`, `close_target`, and `open_high`.
 * Every chart marks each trade: green triangle-up for `open` / `long_hydroxide`, red triangle-down for `open` / `short_hydroxide`, black X for `close`.
 * Charts always show the full trade set. The table filters do not hide markers.
-* The trade table filters by date range, side (`long_hydroxide` or `short_hydroxide`), and event (`open` or `close`). A date is the `YYYY-MM-DD` prefix of the ISO-8601 `ts`.
-* **Export CSV** downloads the filtered table.
+* The trade table filters by date range, side (`long_hydroxide` or `short_hydroxide`), and event (`open` or `close`). A date is the `YYYY-MM-DD` prefix of the stored UTC `ts`, not the Beijing calendar day shown in the table.
+* `ts` is shown as `YYYY-MM-DD HH:MM:SS Beijing (UTC+8)` via `format_beijing`. `2026-03-02T18:30:00+00:00` is `2026-03-03 02:30:00 Beijing (UTC+8)`.
+* `lce` is shown to six decimal places. `fees` is shown to two decimal places on every row. `pnl` is the stored net value, shown to two decimal places; open rows leave it blank. The table does not recompute pnl.
+* **Export CSV** downloads the filtered table in that same displayed form: Beijing timestamps, six-decimal `lce`, two-decimal `fees` and `pnl`, and a blank `pnl` on open rows. It is not a raw dump of the SQLite values.
 
 The reader expects this contract. A database with no `ticks` or `trades` table behaves as empty and the page still renders.
 
@@ -74,7 +78,7 @@ The reader expects this contract. A database with no `ticks` or `trades` table b
 | `ticks` | `ts`, `hydroxide_symbol`, `carbonate_symbol`, `hydroxide_price`, `carbonate_price`, `lce` |
 | `orders` | `id`, `ts`, `leg`, `symbol`, `direction`, `offset`, `volume`, `price`, `status` |
 | `fills` | `id`, `order_id`, `ts`, `symbol`, `price`, `volume` |
-| `trades` | `id`, `ts`, `event` (`open` \| `close`), `side` (`long_hydroxide` \| `short_hydroxide`), `lots`, `hydroxide_price`, `carbonate_price`, `lce`, `pnl` |
+| `trades` | `id`, `ts`, `event` (`open` \| `close`), `side` (`long_hydroxide` \| `short_hydroxide`), `lots`, `hydroxide_price`, `carbonate_price`, `lce`, `pnl`, `fees` |
 
 `ts` is ISO-8601 text. The dashboard does not write orders or fills; the seed includes them so the file matches the contract.
 

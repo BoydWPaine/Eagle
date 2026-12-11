@@ -24,6 +24,8 @@ from urllib.parse import quote
 import pandas as pd
 import yaml
 
+from eagle.dashboard.time import format_beijing
+
 TICK_COLUMNS = (
     "ts",
     "hydroxide_symbol",
@@ -43,6 +45,7 @@ TRADE_COLUMNS = (
     "carbonate_price",
     "lce",
     "pnl",
+    "fees",
 )
 
 TRADE_SIDES = ("long_hydroxide", "short_hydroxide")
@@ -148,8 +151,9 @@ def load_trades(
     """Return trades, optionally filtered.
 
     ``start`` and ``end`` accept a calendar date (``YYYY-MM-DD``) or a full
-    ISO-8601 timestamp. A date matches the calendar day of ``ts``. ``side``
-    is ``long_hydroxide`` or ``short_hydroxide``. ``event`` is ``open`` or
+    ISO-8601 timestamp. A date matches the ``YYYY-MM-DD`` prefix of the
+    stored UTC ``ts``, not the Beijing day shown in the table. ``side`` is
+    ``long_hydroxide`` or ``short_hydroxide``. ``event`` is ``open`` or
     ``close``. ``None`` leaves that filter off.
     """
     if side is not None and side not in TRADE_SIDES:
@@ -179,15 +183,50 @@ def load_trades(
 
 
 def trades_to_records(trades: pd.DataFrame) -> list[dict[str, object]]:
-    """JSON-ready trade rows. Missing pnl becomes ``None``."""
-    frame = trades.reindex(columns=list(TRADE_COLUMNS))
+    """Table rows for the filtered trades.
+
+    ``ts`` is Beijing time (``YYYY-MM-DD HH:MM:SS Beijing (UTC+8)``).
+    ``lce`` has six decimal places. ``fees`` and ``pnl`` have two.
+    ``pnl`` is the stored net value; an open row stays ``None``.
+    """
+    frame = present_trades(trades)
     return json.loads(frame.to_json(orient="records"))
 
 
 def trades_to_csv(trades: pd.DataFrame) -> str:
-    """CSV text for the trade table, including the header."""
-    frame = trades.reindex(columns=list(TRADE_COLUMNS))
+    """CSV of the filtered table, in the same form the table shows.
+
+    Open ``pnl`` is an empty field. Other columns match ``present_trades``.
+    """
+    frame = present_trades(trades)
     return frame.to_csv(index=False, na_rep="")
+
+
+def present_trades(trades: pd.DataFrame) -> pd.DataFrame:
+    """Display copy of ``trades``.
+
+    The date filter still uses the stored UTC ``ts``. This copy is what the
+    table and the CSV export show. ``pnl`` is formatted from the stored
+    number and is not recomputed from prices or fees.
+    """
+    frame = trades.reindex(columns=list(TRADE_COLUMNS)).copy()
+    if frame.empty:
+        return frame
+    frame["ts"] = [format_beijing(value) for value in frame["ts"]]
+    frame["lce"] = [_fixed(value, 6) for value in frame["lce"]]
+    frame["fees"] = [_fixed(value, 2) for value in frame["fees"]]
+    frame["pnl"] = [_present_pnl(value) for value in frame["pnl"]]
+    return frame
+
+
+def _fixed(value: object, places: int) -> str:
+    return f"{float(value):.{places}f}"
+
+
+def _present_pnl(value: object) -> str | None:
+    if value is None or pd.isna(value):
+        return None
+    return _fixed(value, 2)
 
 
 def _is_date(value: str) -> bool:

@@ -15,3 +15,7 @@ The engine stores `ts` as `datetime.isoformat()` of a timezone-aware UTC clock, 
 An open or close marker is drawn at the index of the tick with the same instant, including when one side of the pair is `Z` and the other is `+00:00`.
 
 The committed seed uses that UTC form. Its ticks are Beijing session times on Monday 2026-03-02 and Tuesday 2026-03-03, and it omits the 10:15 break, lunch, and the overnight close.
+
+## Trades table
+
+The table uses the same `format_beijing` label as chart hover. `lce` is six decimal places. `fees` and `pnl` are two decimal places. `fees` is the amount stored on that row. `pnl` is the stored net value, and open rows leave it blank. Date filters still match the stored UTC date. CSV export is that same filtered view. Column details are in `docs/dashboard.md`.

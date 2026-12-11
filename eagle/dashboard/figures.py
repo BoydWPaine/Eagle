@@ -8,11 +8,12 @@ Python, and passed through as text.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
-from zoneinfo import ZoneInfo
+from datetime import datetime
 
 import pandas as pd
 import plotly.graph_objects as go
+
+from eagle.dashboard.time import format_beijing, parse_utc
 
 # Open long_hydroxide, open short_hydroxide, and close are distinct on every chart.
 _MARKERS = (
@@ -21,21 +22,7 @@ _MARKERS = (
     ("close", None, "close", "x", "black"),
 )
 
-# China Standard Time, no daylight-saving transition. The label always says UTC+8.
-_BEIJING = ZoneInfo("Asia/Shanghai")
 _HOVER_TEMPLATE = "%{customdata}<br>%{y}<extra></extra>"
-
-
-def format_beijing(ts: object) -> str:
-    """Format one stored ``ts`` as Beijing wall time.
-
-    The engine writes ``datetime.isoformat()`` of a timezone-aware UTC clock,
-    for example ``2026-12-08T02:00:00+00:00``. A trailing ``Z`` is that same
-    UTC instant. A string with no offset is read as UTC, not as the host's
-    local zone.
-    """
-    local = _parse_utc(ts).astimezone(_BEIJING)
-    return local.strftime("%Y-%m-%d %H:%M:%S") + " Beijing (UTC+8)"
 
 
 def hydroxide_figure(ticks: pd.DataFrame, trades: pd.DataFrame) -> go.Figure:
@@ -152,22 +139,12 @@ def _point_columns(ticks: pd.DataFrame, y: str) -> tuple[list[int], list[object]
     return xs, ys, labels
 
 
-def _parse_utc(ts: object) -> datetime:
-    text = str(ts).strip()
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    moment = datetime.fromisoformat(text)
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=UTC)
-    return moment.astimezone(UTC)
-
-
 def _index_by_instant(ticks: pd.DataFrame) -> dict[datetime, int]:
     found: dict[datetime, int] = {}
     if ticks.empty:
         return found
     for position, ts in enumerate(ticks["ts"].tolist()):
-        found.setdefault(_parse_utc(ts), position)
+        found.setdefault(parse_utc(ts), position)
     return found
 
 
@@ -191,7 +168,7 @@ def _add_trade_markers(
         ys: list[object] = []
         labels: list[str] = []
         for row in subset.itertuples(index=False):
-            position = positions.get(_parse_utc(row.ts))
+            position = positions.get(parse_utc(row.ts))
             if position is None:
                 continue
             xs.append(position)
