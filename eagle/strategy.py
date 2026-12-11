@@ -138,10 +138,11 @@ def trade_pnl(
     exit_hydroxide: float,
     exit_carbonate: float,
 ) -> float:
-    """Spread PnL in CNY.
+    """Gross spread PnL in CNY, before fees.
 
     Both GFEX contracts are 1 ton per lot, so lots are the tonnage on each
-    leg. Fees and slippage are not included.
+    leg. Slippage is not included. The close row stores this gross minus
+    the open fees and the close fees.
     """
     if isinstance(lots, bool) or not isinstance(lots, int) or lots < 1:
         raise ValueError("lots must be a positive integer")

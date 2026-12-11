@@ -57,6 +57,25 @@ lce:
   open_high: 0.95
   close_tolerance: 0.002
 
+# Exchange fees charged on open and on close.
+# mode fixed: open, close_today, and close_overnight are CNY per lot.
+# mode rate: those three are rates. One mode covers all three.
+# close_today applies when the close is on the same Beijing date as the open.
+fees:
+  hydroxide:
+    mode: rate
+    lot_size: 1
+    open: 0.0004
+    close_today: 0.0
+    close_overnight: 0.0004
+  # placeholder, confirm GFEX LC fees
+  carbonate:
+    mode: rate
+    lot_size: 1
+    open: 0.0004
+    close_today: 0.0
+    close_overnight: 0.0004
+
 storage:
   db_path: "eagle.sqlite3"
 
