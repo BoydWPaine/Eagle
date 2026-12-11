@@ -14,21 +14,25 @@ from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from eagle.config import example_fees
 from eagle.dashboard.data import DEFAULT_CLOSE_TARGET
+from eagle.fees import close_fee_kind, net_pnl, spread_fees
+from eagle.strategy import trade_pnl
 
 HYDROXIDE_SYMBOL = "GFEX.lh2605"
 CARBONATE_SYMBOL = "GFEX.lc2605"
 
-# Index into the generated tick series, then event, side, lots, pnl.
+# Index into the generated tick series, then event, side, lots.
 # Shorts are the peaks (LCE above open_high), the long is the trough
 # (LCE below open_low), and closes are the ticks on close_target.
+# Index 33 is Monday and index 44 is Tuesday, so that close is overnight.
 TRADE_PLAN = (
-    (11, "open", "short_hydroxide", 2, None),
-    (22, "close", "short_hydroxide", 2, 960.0),
-    (33, "open", "long_hydroxide", 2, None),
-    (44, "close", "long_hydroxide", 2, 1240.0),
-    (55, "open", "short_hydroxide", 2, None),
-    (66, "close", "short_hydroxide", 2, 480.0),
+    (11, "open", "short_hydroxide", 2),
+    (22, "close", "short_hydroxide", 2),
+    (33, "open", "long_hydroxide", 2),
+    (44, "close", "long_hydroxide", 2),
+    (55, "open", "short_hydroxide", 2),
+    (66, "close", "short_hydroxide", 2),
 )
 
 _N_TICKS = 72
@@ -75,7 +79,8 @@ CREATE TABLE trades (
     hydroxide_price REAL NOT NULL,
     carbonate_price REAL NOT NULL,
     lce REAL NOT NULL,
-    pnl REAL
+    pnl REAL,
+    fees REAL NOT NULL DEFAULT 0
 );
 """
 
@@ -121,8 +126,8 @@ def seed_database(db_path: str | Path) -> Path:
             """
             INSERT INTO trades (
                 id, ts, event, side, lots,
-                hydroxide_price, carbonate_price, lce, pnl
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                hydroxide_price, carbonate_price, lce, pnl, fees
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -135,6 +140,7 @@ def seed_database(db_path: str | Path) -> Path:
                     row["carbonate_price"],
                     row["lce"],
                     row["pnl"],
+                    row["fees"],
                 )
                 for row in trades
             ],
@@ -216,9 +222,48 @@ def _tick(index: int) -> dict[str, object]:
 
 
 def _trades(ticks: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Build trade rows with example-schedule fees and net close pnl.
+
+    Fees use ``example_fees`` and ``spread_fees``, the same functions the
+    engine uses. A close on another Beijing date pays ``close_overnight``.
+    Close ``pnl`` is ``net_pnl(gross, open fees, close fees)``.
+    """
+    schedule = example_fees()
     rows: list[dict[str, object]] = []
-    for trade_id, (index, event, side, lots, pnl) in enumerate(TRADE_PLAN, start=1):
+    opened: dict[str, object] | None = None
+    for trade_id, (index, event, side, lots) in enumerate(TRADE_PLAN, start=1):
         tick = ticks[index]
+        hydroxide = float(tick["hydroxide_price"])
+        carbonate = float(tick["carbonate_price"])
+        if event == "open":
+            fees = spread_fees(schedule, "open", lots, hydroxide, carbonate)
+            pnl = None
+            opened = {
+                "ts": tick["ts"],
+                "side": side,
+                "lots": lots,
+                "hydroxide_price": hydroxide,
+                "carbonate_price": carbonate,
+                "fees": fees,
+            }
+        else:
+            if opened is None:
+                raise RuntimeError("seed close has no open")
+            kind = close_fee_kind(
+                datetime.fromisoformat(str(opened["ts"])),
+                datetime.fromisoformat(str(tick["ts"])),
+            )
+            fees = spread_fees(schedule, kind, int(opened["lots"]), hydroxide, carbonate)
+            gross = trade_pnl(
+                str(opened["side"]),
+                int(opened["lots"]),
+                float(opened["hydroxide_price"]),
+                float(opened["carbonate_price"]),
+                hydroxide,
+                carbonate,
+            )
+            pnl = net_pnl(gross, float(opened["fees"]), fees)
+            opened = None
         rows.append(
             {
                 "id": trade_id,
@@ -230,8 +275,11 @@ def _trades(ticks: list[dict[str, object]]) -> list[dict[str, object]]:
                 "carbonate_price": tick["carbonate_price"],
                 "lce": tick["lce"],
                 "pnl": pnl,
+                "fees": fees,
             }
         )
+    if opened is not None:
+        raise RuntimeError("seed open was not closed")
     return rows
 
 

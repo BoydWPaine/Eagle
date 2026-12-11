@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import ast
+import csv
+import math
 import sqlite3
 from datetime import datetime
+from io import StringIO
 from pathlib import Path
 
 import pytest
 
+from eagle.config import example_fees
 from eagle.dashboard.data import (
     DEFAULT_CLOSE_TARGET,
     DEFAULT_OPEN_HIGH,
@@ -22,6 +26,8 @@ from eagle.dashboard.data import (
     trades_to_records,
 )
 from eagle.dashboard.seed import DEFAULT_DB, create_schema, seed_database
+from eagle.fees import close_fee_kind, net_pnl, spread_fees
+from eagle.strategy import trade_pnl
 
 FIXTURE_CONFIG = (
     Path(__file__).resolve().parents[2] / "eagle" / "dashboard" / "fixtures" / "example.config.yaml"
@@ -435,6 +441,163 @@ def test_committed_fixture_matches_seed(tmp_path: Path) -> None:
 
     lce = load_ticks(loaded.db_path)["lce"]
     assert lce.min() < loaded.open_low < loaded.close_target < loaded.open_high < lce.max()
+
+
+def _is_null(value: object) -> bool:
+    if value is None:
+        return True
+    try:
+        return math.isnan(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _write_display(path: Path) -> None:
+    """One open just before Beijing midnight, and its close the next UTC hour."""
+    conn = sqlite3.connect(path)
+    try:
+        create_schema(conn)
+        conn.executemany(
+            """
+            INSERT INTO trades (
+                id, ts, event, side, lots,
+                hydroxide_price, carbonate_price, lce, pnl, fees
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    1,
+                    "2026-03-02T18:30:00+00:00",
+                    "open",
+                    "long_hydroxide",
+                    1,
+                    85000.0,
+                    100000.0,
+                    0.85,
+                    None,
+                    1.2,
+                ),
+                (
+                    2,
+                    "2026-03-03T01:00:00+00:00",
+                    "close",
+                    "long_hydroxide",
+                    1,
+                    90000.0,
+                    100000.0,
+                    0.851234567,
+                    100.126,
+                    10.256,
+                ),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _display_rows(db: Path) -> tuple[list[dict[str, object]], list[dict[str, str]]]:
+    trades = load_trades(db)
+    records = trades_to_records(trades)
+    exported = list(csv.DictReader(StringIO(trades_to_csv(trades))))
+    return records, exported
+
+
+def test_trade_ts_is_beijing_when_utc_date_differs(tmp_path: Path) -> None:
+    db = tmp_path / "display.db"
+    _write_display(db)
+    records, exported = _display_rows(db)
+    beijing = "2026-03-03 02:30:00 Beijing (UTC+8)"
+    assert records[0]["ts"] == beijing
+    assert exported[0]["ts"] == beijing
+    assert "2026-03-02T18:30:00" not in exported[0]["ts"]
+    assert records[1]["ts"] == "2026-03-03 09:00:00 Beijing (UTC+8)"
+
+
+def test_trade_lce_has_six_decimals(tmp_path: Path) -> None:
+    db = tmp_path / "display.db"
+    _write_display(db)
+    records, exported = _display_rows(db)
+    assert records[0]["lce"] == "0.850000"
+    assert records[1]["lce"] == f"{0.851234567:.6f}" == "0.851235"
+    assert exported[0]["lce"] == "0.850000"
+    assert exported[1]["lce"] == "0.851235"
+    assert all(len(str(row["lce"]).split(".")[1]) == 6 for row in records)
+
+
+def test_trade_fees_have_two_decimals_on_open_and_close(tmp_path: Path) -> None:
+    db = tmp_path / "display.db"
+    _write_display(db)
+    records, exported = _display_rows(db)
+    assert records[0]["event"] == "open"
+    assert records[0]["fees"] == "1.20"
+    assert records[1]["event"] == "close"
+    assert records[1]["fees"] == "10.26"
+    assert exported[0]["fees"] == "1.20"
+    assert exported[1]["fees"] == "10.26"
+
+
+def test_trade_pnl_is_stored_net_two_decimals_and_blank_on_open(tmp_path: Path) -> None:
+    db = tmp_path / "display.db"
+    _write_display(db)
+    records, exported = _display_rows(db)
+    assert records[0]["pnl"] is None
+    assert exported[0]["pnl"] == ""
+    # Stored 100.126, not 100.126 minus the close fee.
+    assert records[1]["pnl"] == "100.13"
+    assert records[1]["pnl"] != f"{100.126 - 10.256:.2f}"
+    assert exported[1]["pnl"] == "100.13"
+
+
+def _assert_seed_fees(db: Path) -> None:
+    trades = load_trades(db)
+    schedule = example_fees()
+    opened = None
+    overnight = 0
+    same_day = 0
+    for row in trades.itertuples(index=False):
+        lots = int(row.lots)
+        hydroxide = float(row.hydroxide_price)
+        carbonate = float(row.carbonate_price)
+        if row.event == "open":
+            expected = spread_fees(schedule, "open", lots, hydroxide, carbonate)
+            assert row.fees == pytest.approx(expected)
+            assert row.fees > 0
+            assert _is_null(row.pnl)
+            opened = row
+            continue
+        assert opened is not None
+        kind = close_fee_kind(
+            datetime.fromisoformat(opened.ts),
+            datetime.fromisoformat(row.ts),
+        )
+        expected = spread_fees(schedule, kind, lots, hydroxide, carbonate)
+        assert row.fees == pytest.approx(expected)
+        gross = trade_pnl(
+            opened.side,
+            int(opened.lots),
+            float(opened.hydroxide_price),
+            float(opened.carbonate_price),
+            hydroxide,
+            carbonate,
+        )
+        assert row.pnl == pytest.approx(net_pnl(gross, float(opened.fees), float(row.fees)))
+        if kind == "close_overnight":
+            overnight += 1
+            assert row.fees > 0
+        else:
+            same_day += 1
+            assert kind == "close_today"
+            assert row.fees == 0
+        opened = None
+    assert opened is None
+    assert overnight >= 1
+    assert same_day >= 1
+
+
+def test_seed_fees_are_nonzero_where_expected_and_overnight_close_exists(tmp_path: Path) -> None:
+    _assert_seed_fees(seed_database(tmp_path / "seed.db"))
+    _assert_seed_fees(DEFAULT_DB)
 
 
 def test_data_layer_does_not_import_dash() -> None:
