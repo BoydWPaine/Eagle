@@ -5,8 +5,10 @@ from __future__ import annotations
 import ast
 import csv
 import math
+import os
 import sqlite3
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
 
@@ -155,11 +157,12 @@ def test_filters_date_side_and_event(tmp_path: Path) -> None:
     db = tmp_path / "trades.db"
     _sample(db)
 
+    # 2026-03-01T23:30:00 has no offset, so it is UTC: 2026-03-02 07:30 Beijing.
     march_2 = load_trades(db, start="2026-03-02", end="2026-03-02")
-    assert list(march_2["id"]) == [2, 3]
+    assert list(march_2["id"]) == [1, 2, 3]
 
     from_march_2 = load_trades(db, start="2026-03-02", end="2026-03-03")
-    assert list(from_march_2["id"]) == [2, 3, 4]
+    assert list(from_march_2["id"]) == [1, 2, 3, 4]
 
     after_noon = load_trades(db, start="2026-03-02T15:00:00")
     assert list(after_noon["id"]) == [3, 4]
@@ -177,6 +180,90 @@ def test_filters_date_side_and_event(tmp_path: Path) -> None:
 
     one = load_trades(db, start="2026-03-02", side="short_hydroxide", event="open")
     assert list(one["id"]) == [2]
+
+
+def test_date_filter_uses_beijing_calendar_date(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inclusive Beijing days, including the 16:00 UTC midnight boundary.
+
+    Host zone is Atlantic (America/Moncton). The filter must still follow
+    Asia/Shanghai, matching the Beijing timestamp the table shows.
+    """
+    previous = os.environ.get("TZ")
+    monkeypatch.setenv("TZ", "America/Moncton")
+    time.tzset()
+    try:
+        local = datetime.fromisoformat("2026-03-02T16:00:00+00:00").astimezone()
+        assert local.utcoffset() != timedelta(hours=8)
+
+        db = tmp_path / "boundary.db"
+        _write(
+            db,
+            [],
+            [
+                (
+                    1,
+                    "2026-03-02T15:59:59Z",
+                    "close",
+                    "long_hydroxide",
+                    1,
+                    1.0,
+                    1.0,
+                    1.0,
+                    None,
+                ),
+                (
+                    2,
+                    "2026-03-02T16:00:00Z",
+                    "open",
+                    "short_hydroxide",
+                    1,
+                    1.0,
+                    1.0,
+                    1.0,
+                    None,
+                ),
+                (
+                    3,
+                    "2026-03-02T18:30:00+00:00",
+                    "open",
+                    "long_hydroxide",
+                    1,
+                    1.0,
+                    1.0,
+                    1.0,
+                    None,
+                ),
+            ],
+        )
+
+        on_second = load_trades(db, start="2026-03-02", end="2026-03-02")
+        on_third = load_trades(db, start="2026-03-03", end="2026-03-03")
+        assert list(on_second["id"]) == [1]
+        assert list(on_third["id"]) == [2, 3]
+        assert 3 not in set(on_second["id"])
+
+        # 15:59:59Z is 23:59:59 Beijing on 03-02; 16:00:00Z is 00:00:00 on 03-03.
+        assert list(load_trades(db, end="2026-03-02")["id"]) == [1]
+        assert list(load_trades(db, start="2026-03-03")["id"]) == [2, 3]
+        assert list(load_trades(db)["id"]) == [1, 2, 3]
+
+        shown_second = trades_to_records(on_second)
+        shown_third = trades_to_records(on_third)
+        assert shown_second[0]["ts"] == "2026-03-02 23:59:59 Beijing (UTC+8)"
+        assert shown_third[0]["ts"] == "2026-03-03 00:00:00 Beijing (UTC+8)"
+        assert shown_third[1]["ts"] == "2026-03-03 02:30:00 Beijing (UTC+8)"
+
+        exported = list(csv.DictReader(StringIO(trades_to_csv(on_third))))
+        assert [row["id"] for row in exported] == ["2", "3"]
+        assert [row["ts"] for row in exported] == [row["ts"] for row in shown_third]
+    finally:
+        if previous is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous
+        time.tzset()
 
 
 def test_filter_rejects_unknown_side_and_event(tmp_path: Path) -> None:

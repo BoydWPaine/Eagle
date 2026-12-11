@@ -18,4 +18,4 @@ The committed seed uses that UTC form. Its ticks are Beijing session times on Mo
 
 ## Trades table
 
-The table uses the same `format_beijing` label as chart hover. `lce` is six decimal places. `fees` and `pnl` are two decimal places. `fees` is the amount stored on that row. `pnl` is the stored net value, and open rows leave it blank. Date filters still match the stored UTC date. CSV export is that same filtered view. Column details are in `docs/dashboard.md`.
+The table uses the same `format_beijing` label as chart hover. `lce` is six decimal places. `fees` and `pnl` are two decimal places. `fees` is the amount stored on that row. `pnl` is the stored net value, and open rows leave it blank. The date-range filter keeps rows whose Beijing (`Asia/Shanghai`) calendar date falls in the inclusive start and end. Either bound may be empty. The comparison runs in the dashboard process and does not use the host or browser timezone. CSV export is that same filtered view, so it follows the Beijing day as well. Side and event filters compare stored values and do not use a date. Column details are in `docs/dashboard.md`.
