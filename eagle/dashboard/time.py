@@ -36,3 +36,12 @@ def format_beijing(ts: object) -> str:
     """
     local = parse_utc(ts).astimezone(_BEIJING)
     return local.strftime("%Y-%m-%d %H:%M:%S") + " Beijing (UTC+8)"
+
+
+def beijing_date(ts: object) -> str:
+    """Calendar date of a stored ``ts`` in Asia/Shanghai, ``YYYY-MM-DD``.
+
+    Same UTC parse and ``Asia/Shanghai`` zone as ``format_beijing``. The host
+    timezone is not consulted. ``2026-03-02T16:00:00Z`` is ``2026-03-03``.
+    """
+    return parse_utc(ts).astimezone(_BEIJING).date().isoformat()

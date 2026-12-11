@@ -66,10 +66,10 @@ How the charts draw this series (index x-axis, hidden axis, Beijing hover) is in
 * The LCE chart has dashed lines at `open_low`, `close_target`, and `open_high`.
 * Every chart marks each trade: green triangle-up for `open` / `long_hydroxide`, red triangle-down for `open` / `short_hydroxide`, black X for `close`.
 * Charts always show the full trade set. The table filters do not hide markers.
-* The trade table filters by date range, side (`long_hydroxide` or `short_hydroxide`), and event (`open` or `close`). A date is the `YYYY-MM-DD` prefix of the stored UTC `ts`, not the Beijing calendar day shown in the table.
+* The trade table filters by date range, side (`long_hydroxide` or `short_hydroxide`), and event (`open` or `close`). Start and end are inclusive Beijing (`Asia/Shanghai`) calendar dates of `ts`, the same day shown in the table. Either bound may be empty. The day is computed in the dashboard process with `ZoneInfo("Asia/Shanghai")`, not the host or browser timezone. The Beijing day starts at 16:00:00 UTC, so `2026-03-02T15:59:59Z` belongs to `2026-03-02` and `2026-03-02T16:00:00Z` belongs to `2026-03-03`. `2026-03-02T18:30:00+00:00` matches `2026-03-03` through `2026-03-03` and does not match `2026-03-02` through `2026-03-02`.
 * `ts` is shown as `YYYY-MM-DD HH:MM:SS Beijing (UTC+8)` via `format_beijing`. `2026-03-02T18:30:00+00:00` is `2026-03-03 02:30:00 Beijing (UTC+8)`.
 * `lce` is shown to six decimal places. `fees` is shown to two decimal places on every row. `pnl` is the stored net value, shown to two decimal places; open rows leave it blank. The table does not recompute pnl.
-* **Export CSV** downloads the filtered table in that same displayed form: Beijing timestamps, six-decimal `lce`, two-decimal `fees` and `pnl`, and a blank `pnl` on open rows. It is not a raw dump of the SQLite values.
+* **Export CSV** downloads the filtered table in that same displayed form: Beijing timestamps, six-decimal `lce`, two-decimal `fees` and `pnl`, and a blank `pnl` on open rows. It uses the same Beijing date range, side, and event filters as the table. It is not a raw dump of the SQLite values.
 
 The reader expects this contract. A database with no `ticks` or `trades` table behaves as empty and the page still renders.
 
@@ -88,4 +88,4 @@ The reader expects this contract. A database with no `ticks` or `trades` table b
 pytest tests/dashboard
 ```
 
-The tests cover tick and trade loading, date/side/event filters, read-only open (`mode=ro`, writes fail), an empty database, and the chart markers and threshold lines.
+The tests cover tick and trade loading, Beijing date / side / event filters, read-only open (`mode=ro`, writes fail), an empty database, and the chart markers and threshold lines.

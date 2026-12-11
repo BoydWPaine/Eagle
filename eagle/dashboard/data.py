@@ -24,7 +24,7 @@ from urllib.parse import quote
 import pandas as pd
 import yaml
 
-from eagle.dashboard.time import format_beijing
+from eagle.dashboard.time import beijing_date, format_beijing
 
 TICK_COLUMNS = (
     "ts",
@@ -132,7 +132,9 @@ def connect_readonly(db_path: str | Path) -> sqlite3.Connection:
     if not path.is_file():
         raise FileNotFoundError(path)
     uri = "file:" + quote(path.resolve().as_posix(), safe="/:") + "?mode=ro"
-    return sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.create_function("beijing_date", 1, _sql_beijing_date)
+    return conn
 
 
 def load_ticks(db_path: str | Path) -> pd.DataFrame:
@@ -151,10 +153,11 @@ def load_trades(
     """Return trades, optionally filtered.
 
     ``start`` and ``end`` accept a calendar date (``YYYY-MM-DD``) or a full
-    ISO-8601 timestamp. A date matches the ``YYYY-MM-DD`` prefix of the
-    stored UTC ``ts``, not the Beijing day shown in the table. ``side`` is
-    ``long_hydroxide`` or ``short_hydroxide``. ``event`` is ``open`` or
-    ``close``. ``None`` leaves that filter off.
+    ISO-8601 timestamp. A date is an inclusive Beijing (Asia/Shanghai)
+    calendar day of ``ts``, the same day ``format_beijing`` shows. Either
+    bound may be omitted. A full timestamp compares the stored ``ts``
+    string. ``side`` is ``long_hydroxide`` or ``short_hydroxide``.
+    ``event`` is ``open`` or ``close``. ``None`` leaves that filter off.
     """
     if side is not None and side not in TRADE_SIDES:
         raise ValueError(f"side must be one of {TRADE_SIDES}")
@@ -163,11 +166,12 @@ def load_trades(
 
     clauses: list[str] = []
     params: list[object] = []
+    # Calendar dates are inclusive Beijing days. Full timestamps compare stored text.
     if start:
-        clauses.append("substr(ts, 1, 10) >= ?" if _is_date(start) else "ts >= ?")
+        clauses.append("beijing_date(ts) >= ?" if _is_date(start) else "ts >= ?")
         params.append(start)
     if end:
-        clauses.append("substr(ts, 1, 10) <= ?" if _is_date(end) else "ts <= ?")
+        clauses.append("beijing_date(ts) <= ?" if _is_date(end) else "ts <= ?")
         params.append(end)
     if side:
         clauses.append("side = ?")
@@ -205,9 +209,10 @@ def trades_to_csv(trades: pd.DataFrame) -> str:
 def present_trades(trades: pd.DataFrame) -> pd.DataFrame:
     """Display copy of ``trades``.
 
-    The date filter still uses the stored UTC ``ts``. This copy is what the
-    table and the CSV export show. ``pnl`` is formatted from the stored
-    number and is not recomputed from prices or fees.
+    Date filtering uses the Beijing calendar day of the stored UTC ``ts``
+    and runs before this copy. The table and the CSV export both show this
+    copy. ``pnl`` is formatted from the stored number and is not recomputed
+    from prices or fees.
     """
     frame = trades.reindex(columns=list(TRADE_COLUMNS)).copy()
     if frame.empty:
@@ -231,6 +236,16 @@ def _present_pnl(value: object) -> str | None:
 
 def _is_date(value: str) -> bool:
     return len(value) == 10 and value[4] == "-" and value[7] == "-"
+
+
+def _sql_beijing_date(value: object) -> str | None:
+    """SQLite ``beijing_date(ts)``: Asia/Shanghai ``YYYY-MM-DD``, or NULL."""
+    if value is None:
+        return None
+    try:
+        return beijing_date(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _load(
