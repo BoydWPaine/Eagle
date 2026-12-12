@@ -24,6 +24,15 @@ before it connects.
 
 Dependencies (`PyYAML`, `tqsdk`, `pytest`, `ruff`) come from `pyproject.toml`.
 
+## Logging
+
+INFO and above go to the console and to `eagle.log` in the working directory.
+The file is opened in append mode with UTF-8, so a restart keeps earlier
+lines. DEBUG is dropped. `eagle.log` is gitignored.
+
+Each poll logs the last price, bid, and ask of both legs. A limit order log
+line includes the price that was sent.
+
 ## Contracts
 
 GFEX lists both legs. Symbols below follow TqSdk's `EXCHANGE.product` rule
@@ -108,7 +117,8 @@ net:   gross - open fees - close fees
 Entry and exit prices on the trade row are the last prices that produced
 the signal. `fills` stores the execution prices separately. On the paper
 executor those two prices match. A live fill can differ. Fee amounts use
-those same trade-row prices. See Trading fees.
+those same trade-row prices. A limit order's bid or ask does not replace
+them. See Trading fees and Orders.
 
 ## Trading fees
 
@@ -169,16 +179,34 @@ it was.
 
 ## Orders
 
-`order_type: limit` sends `insert_order(..., limit_price=last_price)`.
+`order_type: limit` crosses the spread. Each leg is priced on its own:
 
-`order_type: market` sends `limit_price=None`. In current TqSdk that is
-`price_type=ANY`. The library rejects that form for CFFEX, SHFE, INE, SSE,
-SZSE, and DCE options. GFEX is not in that reject list, and the GFEX
-hydroxide notice says the contract supports 市价指令. The published TqSdk
-advanced-order table does not mention GFEX; the code path above is what
-Eagle relies on. The default in `config.example.yaml` is `limit`.
+| Direction | Limit price |
+| --- | --- |
+| BUY | current `ask_price1` |
+| SELL | current `bid_price1` |
 
-The order row's `price` is the limit price, or null for a market order.
+If that side is missing, not a finite number, or not positive, the limit
+price is the last price and the log records a warning that names the symbol
+and the side (`BUY`/`ask` or `SELL`/`bid`).
+
+`order_type: market` sends no price (`limit_price=None`). In current TqSdk
+that is `price_type=ANY`. The library rejects that form for CFFEX, SHFE,
+INE, SSE, SZSE, and DCE options. GFEX is not in that reject list, and the
+GFEX hydroxide notice says the contract supports 市价指令. The published
+TqSdk advanced-order table does not mention GFEX; the code path above is
+what Eagle relies on. The default in `config.example.yaml` is `limit`.
+
+Sim and backtest have no live book. Those quotes use a bid 10 below the last
+price and an ask 10 above it, and a limit order uses that book. Live quotes
+use TqSdk `bid_price1` and `ask_price1`.
+
+The order row's `price` is that limit price, or null for a market order.
+When a live fill has volume but no trade price, the stored fill uses this
+same limit price, then the last price if the order had no limit. Trade-row
+prices and fee math stay on the last prices. The paper executor fills at
+those last prices too.
+
 Orders still working after 15 seconds are cancelled. If either leg is not
 fully filled, the position does not change and Eagle does not send a
 flattening order. A partial spread can be left at the broker. The log line

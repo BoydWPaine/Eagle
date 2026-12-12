@@ -75,6 +75,10 @@ def main(
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        handlers=[
+            logging.FileHandler("eagle.log", mode="a", encoding="utf-8"),
+            logging.StreamHandler(),
+        ],
     )
     in_stream = sys.stdin if stdin is None else stdin
     out_stream = sys.stdout if stdout is None else stdout

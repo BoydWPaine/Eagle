@@ -108,12 +108,17 @@ class Engine:
         decision = decide(side, ratio, self.params)
         ts = self._timestamp()
         logger.info(
-            "lce=%.6f hydroxide=%s %.2f carbonate=%s %.2f position=%s action=%s",
+            "lce=%.6f hydroxide=%s %.2f bid=%s ask=%s "
+            "carbonate=%s %.2f bid=%s ask=%s position=%s action=%s",
             lce,
             hydroxide.symbol,
             hydroxide.last_price,
+            _log_px(hydroxide.bid_price),
+            _log_px(hydroxide.ask_price),
             carbonate.symbol,
             carbonate.last_price,
+            _log_px(carbonate.bid_price),
+            _log_px(carbonate.ask_price),
             side,
             decision.action,
         )
@@ -135,13 +140,15 @@ class Engine:
             return "error"
         reports = self.executor.submit(requests)
         for report in reports:
+            price = report.request.limit_price
             logger.info(
-                "order %s %s %s %s volume=%s status=%s filled=%s %s",
+                "order %s %s %s %s volume=%s price=%s status=%s filled=%s %s",
                 report.request.leg,
                 report.request.symbol,
                 report.request.direction,
                 report.request.offset,
                 report.request.volume,
+                "none" if price is None else f"{price:.2f}",
                 report.status,
                 report.filled_volume,
                 report.message,
@@ -177,7 +184,9 @@ class Engine:
                 raise ExecutionError(
                     f"{quote.symbol} has no tradable underlying yet; refusing to send the order"
                 )
-            limit_price = None if self.order_type == "market" else quote.last_price
+            limit_price = (
+                None if self.order_type == "market" else _limit_price(quote, leg.direction)
+            )
             requests.append(
                 OrderRequest(
                     leg=leg.leg,
@@ -293,6 +302,47 @@ def _price_ok(price: float) -> bool:
     return math.isfinite(price) and price > 0
 
 
+def _limit_price(quote: LegQuote, direction: str) -> float:
+    """Cross the spread: buy at the ask, sell at the bid.
+
+    A missing, non-finite, or non-positive side falls back to the last price.
+    """
+    if direction == "BUY":
+        side, raw = "ask", quote.ask_price
+    elif direction == "SELL":
+        side, raw = "bid", quote.bid_price
+    else:
+        raise ExecutionError(f"unknown direction {direction}")
+    chosen = _positive_price(raw)
+    if chosen is None:
+        logger.warning(
+            "%s %s has no usable %s; using last price",
+            quote.symbol,
+            direction,
+            side,
+        )
+        return quote.last_price
+    return chosen
+
+
+def _positive_price(price: float | None) -> float | None:
+    if isinstance(price, bool) or not isinstance(price, (int, float)):
+        return None
+    number = float(price)
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
+
+
+def _log_px(price: float | None) -> str:
+    if isinstance(price, bool) or not isinstance(price, (int, float)):
+        return "na"
+    number = float(price)
+    if not math.isfinite(number):
+        return "na"
+    return f"{number:.2f}"
+
+
 def _fully_filled(reports: list[OrderReport]) -> bool:
     if not reports:
         return False
@@ -308,6 +358,8 @@ OFFLINE_QUOTES = (
     (90000.0, 100000.0),
     (90000.0, 100000.0),
 )
+# Sim and backtest have no live book. Quote a two-sided market around last.
+OFFLINE_HALF_SPREAD = 10.0
 
 
 class OfflineFeed:
@@ -332,8 +384,8 @@ class OfflineFeed:
         hydroxide, carbonate = self.quotes[self.index % len(self.quotes)]
         self.index += 1
         return (
-            LegQuote(self.hydroxide_symbol, _offline_tradable(self.hydroxide_symbol), hydroxide),
-            LegQuote(self.carbonate_symbol, _offline_tradable(self.carbonate_symbol), carbonate),
+            _offline_quote(self.hydroxide_symbol, hydroxide),
+            _offline_quote(self.carbonate_symbol, carbonate),
         )
 
 
@@ -384,6 +436,16 @@ def run_offline_session(
         engine.run(max_polls=polls)
     finally:
         storage.close()
+
+
+def _offline_quote(symbol: str, last: float) -> LegQuote:
+    return LegQuote(
+        symbol,
+        _offline_tradable(symbol),
+        last,
+        bid_price=last - OFFLINE_HALF_SPREAD,
+        ask_price=last + OFFLINE_HALF_SPREAD,
+    )
 
 
 def _offline_tradable(symbol: str) -> str:
