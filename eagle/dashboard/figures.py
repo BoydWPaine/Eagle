@@ -25,6 +25,15 @@ _MARKERS = (
 _HOVER_TEMPLATE = "%{customdata}<br>%{y}<extra></extra>"
 
 
+def format_threshold(value: float) -> str:
+    """Print an LCE threshold with exactly four digits after the decimal.
+
+    ``0.85`` is ``0.8500``, ``0.9`` is ``0.9000``, and ``0.95`` is ``0.9500``.
+    The chart still draws the line at the raw value.
+    """
+    return f"{value:.4f}"
+
+
 def hydroxide_figure(ticks: pd.DataFrame, trades: pd.DataFrame) -> go.Figure:
     return _price_figure(
         ticks,
@@ -93,7 +102,7 @@ def _price_figure(
             line_dash="dash",
             line_color=line_color,
             line_width=1.5,
-            annotation_text=f"{label} {value:.2f}",
+            annotation_text=f"{label} {format_threshold(value)}",
             annotation_position=position,
             annotation_font_size=11,
             annotation_font_color=line_color,

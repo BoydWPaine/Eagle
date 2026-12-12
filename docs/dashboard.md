@@ -63,7 +63,7 @@ How the charts draw this series (index x-axis, hidden axis, Beijing hover) is in
 ## What the page shows
 
 * Lithium hydroxide and lithium carbonate prices, plus LCE.
-* The LCE chart has dashed lines at `open_low`, `close_target`, and `open_high`.
+* The LCE chart has dashed lines at `open_low`, `close_target`, and `open_high`. Each line is labeled with that name and the value to four decimal places (`0.8500`, `0.9000`, and `0.9500` for the defaults). The caption above the charts prints the same three values the same way.
 * Every chart marks each trade: green triangle-up for `open` / `long_hydroxide`, red triangle-down for `open` / `short_hydroxide`, black X for `close`.
 * Charts always show the full trade set. The table filters do not hide markers.
 * The trade table filters by date range, side (`long_hydroxide` or `short_hydroxide`), and event (`open` or `close`). Start and end are inclusive Beijing (`Asia/Shanghai`) calendar dates of `ts`, the same day shown in the table. Either bound may be empty. The day is computed in the dashboard process with `ZoneInfo("Asia/Shanghai")`, not the host or browser timezone. The Beijing day starts at 16:00:00 UTC, so `2026-03-02T15:59:59Z` belongs to `2026-03-02` and `2026-03-02T16:00:00Z` belongs to `2026-03-03`. `2026-03-02T18:30:00+00:00` matches `2026-03-03` through `2026-03-03` and does not match `2026-03-02` through `2026-03-02`.

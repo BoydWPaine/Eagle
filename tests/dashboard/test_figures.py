@@ -5,10 +5,13 @@ from __future__ import annotations
 import os
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
+from eagle.dashboard.app import create_app
+from eagle.dashboard.data import DashboardConfig
 from eagle.dashboard.figures import carbonate_figure, format_beijing, hydroxide_figure, lce_figure
 
 
@@ -70,6 +73,54 @@ def test_trade_markers_on_each_chart() -> None:
             trades.iloc[1][column],
             trades.iloc[3][column],
         ]
+
+
+def test_lce_threshold_labels_use_four_decimals() -> None:
+    ticks, trades = _frames()
+    # 0.9 and 0.95 must keep trailing zeros. 0.85 is the default open_low.
+    fig = lce_figure(ticks, trades, open_low=0.85, close_target=0.9, open_high=0.95)
+
+    expected = {
+        "open_low": (0.85, "open_low 0.8500"),
+        "close_target": (0.9, "close_target 0.9000"),
+        "open_high": (0.95, "open_high 0.9500"),
+    }
+    labels = {label for _, label in expected.values()}
+    annotations = list(fig.layout.annotations)
+    assert len(annotations) == 3
+    seen: dict[str, str] = {}
+    for annotation in annotations:
+        name = str(annotation.text).split()[0]
+        raw, label = expected[name]
+        assert annotation.text == label
+        assert annotation.y == raw
+        seen[name] = str(annotation.text)
+        for hover in _hover_strings(annotation):
+            assert hover == label
+    assert seen == {name: label for name, (_, label) in expected.items()}
+
+    shapes = list(fig.layout.shapes)
+    assert [float(shape.y0) for shape in shapes] == [0.85, 0.9, 0.95]
+    assert [float(shape.y1) for shape in shapes] == [0.85, 0.9, 0.95]
+    for shape in shapes:
+        for hover in _hover_strings(shape):
+            assert hover in labels
+
+
+def test_lce_threshold_caption_uses_four_decimals(tmp_path: Path) -> None:
+    config = DashboardConfig(
+        db_path=tmp_path / "missing.db",
+        open_low=0.85,
+        close_target=0.9,
+        open_high=0.95,
+        poll_interval_ms=2000,
+    )
+    app = create_app(config)
+    captions = [text for text in _component_strings(app.layout) if text.startswith("Thresholds ")]
+    assert captions == [
+        "Thresholds open_low 0.8500 · close_target 0.9000 · "
+        "open_high 0.9500 · refresh 2000 ms · read-only"
+    ]
 
 
 def test_lce_threshold_lines_only_on_lce_chart() -> None:
@@ -202,6 +253,34 @@ def test_empty_frames_still_draw_thresholds() -> None:
     assert _markers(fig) == {}
     assert sorted(float(shape.y0) for shape in fig.layout.shapes) == [0.85, 0.90, 0.95]
     _assert_hidden_x_axis(fig)
+
+
+def _hover_strings(node: object) -> list[str]:
+    """Hover copy on a threshold annotation or shape, when Plotly set any."""
+    found: list[str] = []
+    for key in ("hovertext", "hovertemplate"):
+        value = getattr(node, key, None)
+        if value:
+            found.append(str(value))
+    label = getattr(node, "label", None)
+    text = getattr(label, "text", None) if label is not None else None
+    if text:
+        found.append(str(text))
+    return found
+
+
+def _component_strings(node: object) -> list[str]:
+    found: list[str] = []
+    children = getattr(node, "children", None)
+    if isinstance(children, str):
+        found.append(children)
+    elif isinstance(children, (list, tuple)):
+        for child in children:
+            if isinstance(child, str):
+                found.append(child)
+            else:
+                found.extend(_component_strings(child))
+    return found
 
 
 def _line(fig):
