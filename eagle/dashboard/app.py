@@ -19,7 +19,12 @@ from eagle.dashboard.data import (
     trades_to_csv,
     trades_to_records,
 )
-from eagle.dashboard.figures import carbonate_figure, hydroxide_figure, lce_figure
+from eagle.dashboard.figures import (
+    carbonate_figure,
+    format_threshold,
+    hydroxide_figure,
+    lce_figure,
+)
 
 _GRAPH = {"height": "300px"}
 _CSS = """<style>
@@ -148,9 +153,9 @@ def _layout(config: DashboardConfig, view: dict[str, object]):
             ),
             html.P(
                 "Thresholds "
-                f"open_low {config.open_low:.2f} · "
-                f"close_target {config.close_target:.2f} · "
-                f"open_high {config.open_high:.2f}"
+                f"open_low {format_threshold(config.open_low)} · "
+                f"close_target {format_threshold(config.close_target)} · "
+                f"open_high {format_threshold(config.open_high)}"
                 f" · refresh {config.poll_interval_ms} ms · read-only",
                 style={"margin": "0 0 12px", "color": "#444"},
             ),

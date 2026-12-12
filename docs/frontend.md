@@ -6,6 +6,8 @@ Points are drawn at indexes `0 .. n-1` in `ts` order. That axis is the point seq
 
 Hover text is formatted in Python and stored on the trace as `customdata`. Plotly prints that string and the y value (prices with a thousands separator and two decimals, LCE with six decimals). It does not format the timestamp in the browser.
 
+The LCE chart labels `open_low`, `close_target`, and `open_high` with the threshold at four decimal places: `0.85` is `0.8500`, `0.9` is `0.9000`, and `0.95` is `0.9500`. The caption under the title uses the same four decimals. The lines stay at the raw threshold values.
+
 ## Timestamps
 
 The engine stores `ts` as `datetime.isoformat()` of a timezone-aware UTC clock, for example `2026-12-08T02:00:00+00:00` (`eagle.engine.Engine._timestamp`). A trailing `Z` is the same UTC instant. A string with no offset is read as UTC, not as the machine's local zone. Conversion uses `zoneinfo.ZoneInfo("Asia/Shanghai")`, which is UTC+8 all year, and the label is `YYYY-MM-DD HH:MM:SS Beijing (UTC+8)`.
