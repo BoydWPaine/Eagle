@@ -201,6 +201,19 @@ def test_tq_executor_reads_trade_records_before_the_account_list():
     assert report[0].filled_volume == 2
 
 
+def test_fill_price_falls_back_to_the_limit_price():
+    finished = _Order("FINISHED", 0)
+    api = _Api(finished)
+    report = TqExecutor(api).submit([_request(limit_price=81000)])
+    assert report[0].status == "filled"
+    assert report[0].fills[0].price == 81000
+
+    market = _Order("FINISHED", 0, order_id="oid-m")
+    api = _Api(market)
+    report = TqExecutor(api).submit([_request(limit_price=None)])
+    assert report[0].fills[0].price == 80000
+
+
 def test_tq_executor_reads_account_trades_and_average_price():
     class _Trade:
         order_id = "oid-1"

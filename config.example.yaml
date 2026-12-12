@@ -28,7 +28,8 @@ contracts:
   carbonate_symbol: "KQ.m@GFEX.lc"
 
 lots: 2
-# limit sends last price. market sends a TqSdk market order (no limit price).
+# limit crosses the spread (buy at the ask, sell at the bid).
+# market sends no price.
 order_type: limit
 
 market:

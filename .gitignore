@@ -223,6 +223,7 @@ __marimo__/
 # config.example.yaml is the tracked template and must stay committable.
 config.yaml
 !config.example.yaml
+eagle.log
 *.db
 eagle.sqlite3
 *.sqlite3
