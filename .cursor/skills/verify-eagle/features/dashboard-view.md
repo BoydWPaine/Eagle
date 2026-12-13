@@ -28,6 +28,7 @@ What the harness does:
 - If the dashboard tree is present, it starts `python -m eagle.dashboard` in its own process group and waits until that process's log prints an `http://127.0.0.1` or `http://localhost` URL that returns HTTP 200.
 - It then installs Playwright only if that URL is ready, launches headless Chromium, and saves a full-page PNG under `/tmp/eagle-verify/<timestamp>/dashboard.png`.
 - A server that happens to be on port 8050 but was not started by this harness is not treated as the dashboard.
+- After the screenshot, the same URL is driven again: one tab per pair in the config the process loaded, that tab's trades and position, and that tab's CSV download. See [multi-pair.md](multi-pair.md).
 
 ## Gotchas
 

@@ -11,6 +11,7 @@ person reaches it, how the harness drives it, and what commonly goes wrong.
 | Trade history in SQLite | [trade-history-sqlite.md](trade-history-sqlite.md) | `eagle/__main__.py` or `config.example.yaml` is absent, so the step is not present on this ref. A fixture database is not a substitute. No database is created to fake this. |
 | Session gating | [session-gating.md](session-gating.md) | `eagle/__main__.py`, `eagle/sessions.py`, or `config.example.yaml` is absent, so the idle run and the live refusal are not present on this ref. |
 | Config loading | [config-loading.md](config-loading.md) | `config.example.yaml` is not in this checkout yet. Steps that open it are not present on this ref. `config.yaml` must stay untracked. |
+| Multi-pair | [multi-pair.md](multi-pair.md) | `eagle/__main__.py`, the storage/engine/session modules, or `config.example.yaml` is absent, so the pair checks are not present on this ref. The dashboard tab checks are not present when `eagle/dashboard` is absent. |
 
 The harness prints `not present on this ref` for a missing tree. That line is
 not a pass. Do not add a stub package so the line disappears.

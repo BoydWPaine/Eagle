@@ -19,8 +19,11 @@ Default windows are Beijing time, bounds inclusive, weekdays `mon`–`fri`:
 | 10:30:01 | 11:29:59 |
 | 13:30:01 | 14:59:59 |
 
-There is no night window. The morning break (`10:15:00`–`10:30:00`) and the
-lunch break are closed. `sessions.enforce` defaults to true.
+The top-level schedule has no night window. The morning break
+(`10:15:00`–`10:30:00`) and the lunch break are closed. A pair may add its
+own block. The gold pair in `config.example.yaml` adds `21:00:00`–`02:30:00`,
+owned by the weekday it starts on, so Friday night stays open through
+Saturday `02:30:00`. `sessions.enforce` defaults to true.
 `--ignore-sessions` turns enforcement off for sim and backtest.
 `sessions.enforce: false` is the same switch in the file. Live mode refuses
 both and exits before `connect`.
@@ -47,10 +50,10 @@ What the harness does:
 
 - The trade-history sim is a different process. It passes `--ignore-sessions` so its ticks do not depend on the clock. This check does not.
 - If `eagle/__main__.py`, `eagle/sessions.py`, or `config.example.yaml` is missing, both steps print `not present on this ref`.
-- Otherwise it writes `<evidence>/session-idle.config.yaml` the same way as the sim config: credential fields are `blank`, `mode` is `sim`, `live_trading_confirmed` is false, and the database is `<evidence>/session-idle.sqlite3`. `sessions.enforce` is true. The windows and weekdays come from the example. The report compares them to `SessionsConfig()` defaults.
-- It asks `eagle.sessions.is_open` and `next_open` with `datetime.now(UTC)`.
+- Otherwise it writes `<evidence>/session-idle.config.yaml` the same way as the sim config: credential fields are `blank`, `mode` is `sim`, `live_trading_confirmed` is false, and the database is `<evidence>/session-idle.sqlite3`. `sessions.enforce` is true. The windows and weekdays come from the example, including a pair that carries its own block. The report compares the top-level windows to `SessionsConfig()` defaults.
+- It asks `eagle.sessions.is_open` and `next_open` with `datetime.now(UTC)` for every pair schedule.
   - Already outside, and the next open is at least 90 seconds away: keep the real windows. The report names Beijing time and says no hook was applied.
-  - Inside a session, or the next open is closer than 90 seconds: set `sessions.weekdays` to the next weekday so this instant is closed. If that field is missing, replace `sessions.sessions` with a one-second window about three hours ahead. The report names which field moved. The 90 second margin is longer than the 15 second run, so the process cannot wake into the open before it is killed.
+  - Any pair is inside a session, or a next open is closer than 90 seconds: set `sessions.weekdays` on the top-level block and on each pair block so this instant is closed for every pair. If that field is missing, replace `sessions.sessions` on those same blocks with a one-second window about three hours ahead. The report names which field moved. The 90 second margin is longer than the 15 second run, so the process cannot wake into the open before it is killed.
   - Neither field exists on `SessionsConfig`: print `SKIP` with Beijing time and do not start the engine. A skip is not a pass and does not fail the script.
 - The idle command is `python -m eagle --config <evidence>/session-idle.config.yaml --mode sim`. It does not pass `--ignore-sessions`. `TQ_*` and `TQSDK*` are stripped. After the idle line appears, or after 15 seconds, the harness signals that pid. `PASS` requires the idle line, no traceback, and `ticks=0` (and `trades=0`).
 - The live command is `python -m eagle --config <evidence>/session-idle.config.yaml --mode live --ignore-sessions`, bounded by `timeout 15`. `PASS` requires exit 1, the refusal line above, and none of `Using TqSim`, `Live trading confirmed`, `failed to connect`, or a traceback.
@@ -59,7 +62,7 @@ What the harness does:
 
 - `--ignore-sessions` on the trade-history sim is required. Leaving it off makes that check idle outside the session and report zero ticks.
 - Passing `--ignore-sessions` on the idle process makes it poll and write ticks. That is a failed idle check.
-- Do not invent a clock env var. The engine does not read one. The weekday and window fields are the hook.
+- Do not invent a clock env var. The CLI reads `datetime.now(UTC)`. The weekday and window fields are the hook for this idle run. The separate night-window check pins `Engine(clock=...)` instead. See [multi-pair.md](multi-pair.md).
 - A `SKIP` line is not success. Do not rewrite it as `PASS`.
 - The live refusal returns before `resolve_backend`. `Using TqSim` is the line printed immediately before `connect`. Seeing it means the refusal did not hold.
 - The temp config stays under `/tmp/eagle-verify/`. Credential fields are `blank`. Do not commit it.

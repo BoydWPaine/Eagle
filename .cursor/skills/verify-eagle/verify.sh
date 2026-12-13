@@ -892,7 +892,7 @@ drive_trade_history() {
     mark_pass "trade history ticks=${ticks} trades=${trades}"
     return 0
   fi
-  mark_fail "trade history ticks=${ticks} trades=${trades} db=${db} poll_interval_seconds=${poll}. Offline sim sleeps poll_interval_seconds before each quote, then writes a tick. It writes a trade when the ratio is below lce.open_low or above lce.open_high, or when an open position is within lce.close_tolerance of lce.close_target. Built-in quote ratios are 0.80, 0.88, 0.90, 0.90. Example open_low 0.85 opens on the first quote, so both tables have rows after one poll interval once import has finished. Thresholds that contain every quote never write a trade, at any duration. The harness waits min(90, max(12, ceil(poll)*2+20)) seconds, does not change those thresholds, and does not insert rows."
+  mark_fail "trade history ticks=${ticks} trades=${trades} db=${db} poll_interval_seconds=${poll}. Offline sim sleeps poll_interval_seconds before each quote, then writes a tick. It writes a trade when a pair's ratio is below that pair's price_ratio.open_low or above price_ratio.open_high, or when an open position is within price_ratio.close_tolerance of price_ratio.close_target. Built-in quote ratios are 0.80, 0.88, 0.90, 0.90. Example lithium open_low 0.8852 and gold open_low 0.995 are both above 0.80, so the first quote opens both pairs and both tables have rows after one poll interval once import has finished. Thresholds that contain every quote never write a trade, at any duration. The harness waits min(90, max(12, ceil(poll)*2+20)) seconds, does not change those thresholds, and does not insert rows."
   if [[ -f "$base/engine.log" ]]; then
     say "----- engine.log (tail) -----"
     tail -n 20 "$base/engine.log" | tee -a "$LOG"
@@ -1411,6 +1411,129 @@ drive_config() {
   fi
 }
 
+# multi_pair.py prints PASS/FAIL lines. A crash with no FAIL line is a failure.
+# A missing tree is "not present", one line per check, and is not a pass.
+run_checker() {
+  local name="$1"
+  shift
+  local script="$ROOT/.cursor/skills/verify-eagle/multi_pair.py"
+  local out="$EVIDENCE/multi-${name}.out"
+  local err="$EVIDENCE/multi-${name}.err"
+  local rc=0
+  local status message fails=0
+  "$PY" "$script" "$name" "$@" >"$out" 2>"$err" || rc=$?
+  if [[ -s "$out" ]]; then
+    while IFS=$'\t' read -r status message || [[ -n "${status:-}" ]]; do
+      [[ -z "${status:-}" ]] && continue
+      case "$status" in
+        PASS) mark_pass "$message" ;;
+        FAIL) mark_fail "$message"; fails=$((fails + 1)) ;;
+        *)
+          mark_fail "multi-pair ${name} unreadable result: ${status} ${message}"
+          fails=$((fails + 1))
+          ;;
+      esac
+    done <"$out"
+  fi
+  if [[ "$rc" -ne 0 && "$fails" -eq 0 ]]; then
+    say "----- multi-pair ${name} (exit ${rc}) -----"
+    if [[ -s "$err" ]]; then
+      tail -n 40 "$err" | tee -a "$LOG"
+    fi
+    mark_fail "multi-pair ${name} exited ${rc} without a FAIL line"
+  elif [[ "$rc" -ne 0 && -s "$err" ]]; then
+    say "----- multi-pair ${name} stderr -----"
+    tail -n 20 "$err" | tee -a "$LOG"
+  fi
+}
+
+drive_multi_pair() {
+  local -a missing=()
+  say "== Multi-pair =="
+  [[ -f "$ROOT/eagle/__main__.py" ]] || missing+=("eagle/__main__.py")
+  [[ -f "$ROOT/eagle/config.py" ]] || missing+=("eagle/config.py")
+  [[ -f "$ROOT/eagle/storage.py" ]] || missing+=("eagle/storage.py")
+  [[ -f "$ROOT/eagle/engine.py" ]] || missing+=("eagle/engine.py")
+  [[ -f "$ROOT/eagle/sessions.py" ]] || missing+=("eagle/sessions.py")
+  [[ -f "$ROOT/config.example.yaml" ]] || missing+=("config.example.yaml")
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    mark_absent "contract_pairs load and rejection (missing ${missing[*]})"
+    mark_absent "duplicate pair name rejected (missing ${missing[*]})"
+    mark_absent "open_low >= open_high rejected (missing ${missing[*]})"
+    mark_absent "non-positive lots rejected (missing ${missing[*]})"
+    mark_absent "missing contract_pairs rejected (missing ${missing[*]})"
+    mark_absent "pair tags on ticks, trades, and orders (missing ${missing[*]})"
+    mark_absent "gold order lots (missing ${missing[*]})"
+    mark_absent "per-pair night session before midnight (missing ${missing[*]})"
+    mark_absent "per-pair night session after midnight (missing ${missing[*]})"
+    mark_absent "legacy database migration (missing ${missing[*]})"
+    mark_absent "legacy database migration is idempotent (missing ${missing[*]})"
+    return 0
+  fi
+  if [[ -z "${PY:-}" || "${INSTALL_OK:-0}" -ne 1 ]]; then
+    mark_fail "contract_pairs load did not run because install failed"
+    mark_fail "duplicate pair name rejection did not run because install failed"
+    mark_fail "open_low >= open_high rejection did not run because install failed"
+    mark_fail "non-positive lots rejection did not run because install failed"
+    mark_fail "missing contract_pairs rejection did not run because install failed"
+    mark_fail "pair tags did not run because install failed"
+    mark_fail "gold order lots did not run because install failed"
+    mark_fail "per-pair night session before midnight did not run because install failed"
+    mark_fail "per-pair night session after midnight did not run because install failed"
+    mark_fail "legacy database migration did not run because install failed"
+    mark_fail "legacy database migration idempotent check did not run because install failed"
+    return 0
+  fi
+  run_checker config \
+    --evidence "$EVIDENCE" --repo "$ROOT" --example "$ROOT/config.example.yaml"
+  local base="$EVIDENCE"
+  if [[ ! -f "$base/sim.config.yaml" && -f /tmp/eagle-verify/latest/sim.config.yaml ]]; then
+    base="/tmp/eagle-verify/latest"
+  fi
+  if [[ -f "$base/sim.config.yaml" && -f "$base/eagle.sqlite3" ]]; then
+    run_checker pair-rows \
+      --evidence "$EVIDENCE" --repo "$ROOT" \
+      --config "$base/sim.config.yaml" --db "$base/eagle.sqlite3"
+  else
+    mark_fail "pair tags: sim config or eagle.sqlite3 is missing from the evidence directory"
+    mark_fail "gold order lots: sim config or eagle.sqlite3 is missing from the evidence directory"
+  fi
+  run_checker sessions \
+    --evidence "$EVIDENCE" --repo "$ROOT" --example "$ROOT/config.example.yaml"
+  run_checker migration --evidence "$EVIDENCE" --repo "$ROOT"
+}
+
+drive_dashboard_pairs() {
+  local url_file log_file url
+  if ! dashboard_tree_present; then
+    mark_absent "dashboard pair tabs (no eagle/dashboard package)"
+    mark_absent "dashboard pair trades and position (no eagle/dashboard package)"
+    mark_absent "dashboard pair CSV export (no eagle/dashboard package)"
+    return 0
+  fi
+  url_file="$EVIDENCE/dashboard.url"
+  log_file="$EVIDENCE/dashboard.log"
+  if [[ ! -f "$url_file" && -f /tmp/eagle-verify/latest/dashboard.url ]]; then
+    url_file="/tmp/eagle-verify/latest/dashboard.url"
+    log_file="/tmp/eagle-verify/latest/dashboard.log"
+  fi
+  if [[ ! -f "$url_file" ]]; then
+    mark_fail "dashboard pair tabs: dashboard URL was not started"
+    mark_fail "dashboard pair trades and position: dashboard URL was not started"
+    mark_fail "dashboard pair CSV export: dashboard URL was not started"
+    return 0
+  fi
+  if [[ -z "${PY:-}" || "${INSTALL_OK:-0}" -ne 1 ]]; then
+    mark_fail "dashboard pair tabs did not run because install failed"
+    mark_fail "dashboard pair trades and position did not run because install failed"
+    mark_fail "dashboard pair CSV export did not run because install failed"
+    return 0
+  fi
+  url="$(tr -d '[:space:]' <"$url_file")"
+  run_checker dashboard \
+    --evidence "$EVIDENCE" --repo "$ROOT" --url "$url" --log "$log_file"
+}
+
 evidence_section() {
   say "== Evidence =="
   say "proof directory (not in the repo, do not commit): ${EVIDENCE}"
@@ -1494,7 +1617,9 @@ run_all() {
     mark_fail "doctor imports did not run because install failed"
   fi
   drive_dashboard
+  drive_dashboard_pairs
   drive_trade_history
+  drive_multi_pair
   drive_session_gating
   drive_config
   evidence_section
@@ -1534,7 +1659,9 @@ main() {
         cp /tmp/eagle-verify/latest/dashboard.url "$EVIDENCE/dashboard.url"
       fi
       drive_dashboard
+      drive_dashboard_pairs
       drive_trade_history
+      drive_multi_pair
       drive_session_gating
       drive_config
       evidence_section
