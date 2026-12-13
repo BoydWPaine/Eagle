@@ -313,6 +313,10 @@ not currently name `config.yaml` or `eagle.sqlite3`; keep them out of commits.
 
 ## Database
 
+Multi-pair column names, the pair list, and the per-pair queries are in
+[Dashboard data contract](#dashboard-data-contract). Implement that section.
+The DDL below is what the current code creates.
+
 `storage.db_path` is a sqlite file. The connection enables foreign keys and WAL so
 a reader can run while the engine writes. One poll commits the tick first,
 then commits orders, fills, and the trade together. Column names, order, and
@@ -399,3 +403,586 @@ guard, GFEX session hours, the schema, and a scripted market. They do not log in
 The paper executor used there fills at the decision last price. It is not
 a second market-data source. The process started with `python -m eagle`
 always uses TqSdk for quotes and orders.
+
+## Dashboard data contract
+
+This is the multi-pair contract. Implement it under this text. Names,
+signatures, column lists, and SQL in this section stay as written.
+`eagle/dashboard/**`, dashboard tests, and dashboard fixtures stay
+unchanged: the dashboard slice reads this contract later. The engine
+database uses the schema below. `eagle/dashboard/fixtures/seed.db` is not
+part of that database and is not rewritten here.
+
+One sqlite file, `storage.db_path`, holds every pair. One `TqApi` session
+subscribes to every leg. Each pair has its own ratio, position, and
+session clock. Live guards stay process-wide.
+
+### Pair list
+
+The dashboard and the engine read the same YAML file (`--config`, default
+`config.yaml`). The pair list is the top-level key `contract_pairs`, a
+non-empty list, in file order. That order is the order both sides show.
+
+`load_config` in `eagle/config.py` requires `contract_pairs` and rejects a
+file that still has `contracts`, `lce`, top-level `lots`, or top-level
+`fees`. Those keys are unknown. `KQ.m@...` remains a valid leg symbol.
+`load_config` still pops `dashboard` and ignores it. `order_type` stays
+top-level (`market` or `limit`, default `limit`) and applies to every pair.
+
+The dashboard loads pairs with this function in `eagle/config.py`. It does
+not go through `load_config`, so it does not need `tqsdk` or `broker`.
+
+```python
+def load_contract_pairs(path: str | Path) -> tuple[ContractPair, ...]:
+```
+
+A missing file, invalid YAML, or an invalid pair raises `ConfigError`.
+Unknown top-level keys are ignored here. Top-level `sessions`, when the
+key is present, is validated even if every pair has its own block.
+`storage.db_path` and `dashboard.poll_interval_seconds` stay the
+dashboard's own read. Relative `storage.db_path` still resolves against
+the directory that contains the config file. The dashboard does not read
+`lce`, `contracts`, top-level `lots`, or top-level `fees`. Chart
+thresholds come from `price_ratio` on each pair.
+
+`ContractPair`, `ContractLeg`, `LegFees`, and `PriceRatio` are frozen
+dataclasses in `eagle/config.py`. `sessions` is the existing
+`SessionsConfig` from `eagle/sessions.py`. `load_config` puts the same
+tuple on `Config.contract_pairs` and drops `hydroxide_symbol`,
+`carbonate_symbol`, `lots`, `open_low`, `open_high`, `close_target`, and
+`close_tolerance` from `Config`.
+
+| Field | Config path | Rule |
+| --- | --- | --- |
+| `name` | `contract_pairs[].name` | Non-empty string after `strip`. Internal spaces stay. The stripped value is the pair key. |
+| `leading_leg.symbol` | `contract_pairs[].leading_leg.symbol` | Non-empty string after `strip`. `KQ.m@...` allowed. |
+| `leading_leg.lots` | `contract_pairs[].leading_leg.lots` | Integer `>= 1`. A boolean is rejected. |
+| `leading_leg.fees.mode` | `contract_pairs[].leading_leg.fees.mode` | `fixed` or `rate`. |
+| `leading_leg.fees.lot_size` | `contract_pairs[].leading_leg.fees.lot_size` | Finite number `> 0`. |
+| `leading_leg.fees.tick_size` | `contract_pairs[].leading_leg.fees.tick_size` | Finite number `> 0`. Held on `LegFees` only. |
+| `leading_leg.fees.open` | `contract_pairs[].leading_leg.fees.open` | Finite number `>= 0`. |
+| `leading_leg.fees.close_today` | `contract_pairs[].leading_leg.fees.close_today` | Finite number `>= 0`. |
+| `leading_leg.fees.close_overnight` | `contract_pairs[].leading_leg.fees.close_overnight` | Finite number `>= 0`. |
+| `trailing_leg.*` | `contract_pairs[].trailing_leg.*` | Same fields and rules as `leading_leg`. |
+| `price_ratio.open_low` | `contract_pairs[].price_ratio.open_low` | Finite number `> 0`. |
+| `price_ratio.open_high` | `contract_pairs[].price_ratio.open_high` | Finite number, and `> open_low`. |
+| `price_ratio.close_target` | `contract_pairs[].price_ratio.close_target` | Finite number `> 0`. It does not have to sit between the opens. |
+| `price_ratio.close_tolerance` | `contract_pairs[].price_ratio.close_tolerance` | Finite number `>= 0`. |
+| `sessions` | `contract_pairs[].sessions` | Optional. Same shape as top-level `sessions`. |
+
+`tick_size` is parsed onto the leg and kept in memory. No table stores it.
+Limit prices ignore it.
+
+Within one pair the two symbols differ. Across the whole list a symbol
+string appears once. Comparison is the stripped string. `KQ.m@GFEX.li` and
+`GFEX.li2706` are different strings and both are allowed. Startup does not
+resolve `underlying_symbol`.
+
+Omitting a pair's `sessions` key uses the top-level `sessions` object when
+that key exists, otherwise `SessionsConfig()` (enforce true,
+`Asia/Shanghai`, Monday–Friday, the three GFEX day windows). A pair
+`sessions` mapping is its own schedule. Omitted fields inside that mapping
+take those `SessionsConfig` defaults, not the top-level values. A night
+window that should stand alone is listed by itself. `sessions: null` on
+either level is an error.
+
+These `ConfigError` messages are fixed:
+
+| Condition | Message |
+| --- | --- |
+| `contract_pairs` absent | `missing contract_pairs` |
+| not a list | `contract_pairs must be a list` |
+| empty list | `contract_pairs must not be empty` |
+| blank name at index `i` | `contract_pairs[i].name must be a non-empty string` |
+| duplicate stripped name | `duplicate contract pair name: {name}` |
+| `open_low >= open_high` | `contract_pairs[{name}].price_ratio.open_high must be greater than open_low` |
+| lots not an integer | `contract_pairs[{name}].leading_leg.lots must be an integer` (or `trailing_leg`) |
+| lots `< 1` | `contract_pairs[{name}].leading_leg.lots must be >= 1` (or `trailing_leg`) |
+| same symbol on both legs | `contract_pairs[{name}].leading_leg.symbol and trailing_leg.symbol must be different` |
+| symbol reused | `duplicate symbol: {symbol}` |
+| dropped or other unknown engine keys | `config has unknown keys: {sorted names joined by ', '}` |
+
+Other pair errors name the full dotted path and the reason. `load_config`
+is what reports unknown top-level keys. `load_contract_pairs` does not.
+
+Shape, with the lithium history key and a second pair that shows unequal
+lots and a window that crosses midnight:
+
+```yaml
+contract_pairs:
+  - name: "lithium hydroxide / lithium carbonate"
+    leading_leg:
+      symbol: "KQ.m@GFEX.li"
+      lots: 2
+      fees:
+        mode: rate
+        lot_size: 1
+        tick_size: 1
+        open: 0.0004
+        close_today: 0.0
+        close_overnight: 0.0004
+    trailing_leg:
+      symbol: "KQ.m@GFEX.lc"
+      lots: 2
+      fees:
+        mode: rate
+        lot_size: 1
+        tick_size: 1
+        open: 0.0004
+        close_today: 0.0
+        close_overnight: 0.0004
+    price_ratio:
+      open_low: 0.85
+      open_high: 0.95
+      close_target: 0.90
+      close_tolerance: 0.002
+  - name: "example overnight pair"
+    leading_leg:
+      symbol: "KQ.m@EXCHANGE.lead"
+      lots: 1
+      fees:
+        mode: fixed
+        lot_size: 1000
+        tick_size: 0.02
+        open: 10
+        close_today: 0
+        close_overnight: 10
+    trailing_leg:
+      symbol: "KQ.m@EXCHANGE.trail"
+      lots: 2
+      fees:
+        mode: fixed
+        lot_size: 15
+        tick_size: 1
+        open: 5
+        close_today: 0
+        close_overnight: 5
+    price_ratio:
+      open_low: 0.85
+      open_high: 0.95
+      close_target: 0.90
+      close_tolerance: 0.002
+    sessions:
+      enforce: true
+      timezone: "Asia/Shanghai"
+      weekdays: [mon, tue, wed, thu, fri]
+      sessions:
+        - start: "21:00:00"
+          end: "02:30:00"
+```
+
+`tick_size: 1` on the lithium pair is a placeholder in this shape. The
+loader stores the configured number and pricing does not read it. The
+second pair's symbols are placeholders for unequal lots and a midnight
+window. A real symbol such as `KQ.m@SHFE.au` is a normal leg symbol.
+
+#### Sessions that cross midnight
+
+`SessionWindow` allows `start > end`. That window belongs to the weekday
+on which it starts. `start == end` is rejected (`start must not equal
+end`). Bounds stay inclusive. A window listed for `fri` as
+`21:00:00`–`02:30:00` is open from Friday 21:00:00 through Saturday
+02:30:00. Saturday does not have to be in `weekdays`. Saturday 21:00 is
+closed unless `sat` is listed. Monday 00:30 is closed: the previous
+calendar day is Sunday, and the Monday window has not started.
+
+`is_open` converts a timezone-aware UTC instant into `sessions.timezone`
+and rejects a naive datetime. For each window:
+
+- `start <= end`: open when today's weekday is listed and `start <= clock <= end`.
+- `start > end`: open when today's weekday is listed and `clock >= start`, or when yesterday's weekday is listed and `clock <= end`.
+
+`next_open` is the next `start` on a listed weekday, strictly after the
+instant, as timezone-aware UTC. The morning half is not a start. An
+instant already inside a window, including Saturday 01:00 of a Friday
+night window, returns the following start. The search horizon stays 8
+days.
+
+Overlap uses inclusive ranges on the clock. An overnight window is
+`[start, 23:59:59]` plus `[00:00:00, end]`. Two ranges overlap when they
+share a second, including a shared endpoint. The day windows
+`09:00:01`–`10:14:59`, `10:30:01`–`11:29:59`, and `13:30:01`–`14:59:59`
+do not overlap `21:00:00`–`02:30:00`. A window that starts at `02:30:00`
+does overlap that night window.
+
+Each pair is gated on its resolved schedule. While a pair is closed the
+engine writes no tick, no order, and no trade for it. Other pairs
+continue. The process sleeps only when every enforced pair is closed. It
+wakes at the soonest `next_open`, and at least every 60 seconds, and the
+idle line still contains `idle outside GFEX session` plus the pair name.
+`--ignore-sessions` turns enforcement off for every pair in sim and
+backtest. Live mode refuses that flag, refuses a resolved `enforce: false`
+on any pair, and exits nonzero before connect.
+
+### Pair key
+
+The key is `ContractPair.name` after `strip`. It is stored in the `pair`
+column and bound as `:pair`. Match is exact and case-sensitive.
+`Gold` and `gold` are different keys. The dashboard and the engine use
+that string only. They do not join on symbols.
+
+Migrated rows are tagged with this exact value, spaces included:
+
+```text
+lithium hydroxide / lithium carbonate
+```
+
+A config pair with that name is the continuation of the pre-migration
+lithium book. Any other name does not see those rows.
+
+### Schema
+
+Fresh databases are created with the DDL below. `Storage` then runs the
+migration. There is no `positions` table. Current position is derived
+from `trades`. `fills` has no `pair` column. Its pair is `orders.pair`
+through `order_id`. `orders.pair` is required because `leg` is only
+`leading` or `trailing`.
+
+`ts` is timezone-aware ISO8601 UTC from the engine clock, the same
+`datetime.isoformat()` value as today. Readers select columns by name.
+`trades.fees` stays `REAL NOT NULL DEFAULT 0` and stays the last column.
+`trades.pnl` stays the column immediately before `fees`, nullable.
+
+```sql
+CREATE TABLE ticks (
+    ts TEXT NOT NULL,
+    pair TEXT NOT NULL,
+    leading_symbol TEXT NOT NULL,
+    trailing_symbol TEXT NOT NULL,
+    leading_price REAL NOT NULL,
+    trailing_price REAL NOT NULL,
+    ratio REAL NOT NULL
+);
+
+CREATE TABLE orders (
+    id INTEGER PRIMARY KEY,
+    ts TEXT NOT NULL,
+    pair TEXT NOT NULL,
+    leg TEXT NOT NULL CHECK (leg IN ('leading', 'trailing')),
+    symbol TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    offset TEXT NOT NULL,
+    volume INTEGER NOT NULL,
+    price REAL,
+    status TEXT NOT NULL
+);
+
+CREATE TABLE fills (
+    id INTEGER PRIMARY KEY,
+    order_id INTEGER NOT NULL REFERENCES orders(id),
+    ts TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    price REAL NOT NULL,
+    volume INTEGER NOT NULL
+);
+
+CREATE TABLE trades (
+    id INTEGER PRIMARY KEY,
+    ts TEXT NOT NULL,
+    pair TEXT NOT NULL,
+    event TEXT NOT NULL CHECK (event IN ('open', 'close')),
+    side TEXT NOT NULL CHECK (side IN ('long_leading', 'short_leading')),
+    leading_lots INTEGER NOT NULL,
+    trailing_lots INTEGER NOT NULL,
+    leading_price REAL NOT NULL,
+    trailing_price REAL NOT NULL,
+    ratio REAL NOT NULL,
+    pnl REAL,
+    fees REAL NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_ticks_pair_ts ON ticks (pair, ts);
+CREATE INDEX IF NOT EXISTS idx_trades_pair_id ON trades (pair, id);
+CREATE INDEX IF NOT EXISTS idx_orders_pair_id ON orders (pair, id);
+```
+
+`ticks.leading_symbol` and `ticks.trailing_symbol` are the configured
+quote symbols, including a `KQ.m@` symbol. `orders.symbol` is the
+tradable month when the config uses `KQ.m@`, and the configured symbol
+otherwise. `orders.volume` is that leg's lots. `direction` is `BUY` or
+`SELL`. `offset` is `OPEN` or `CLOSE`. `status` is `filled`, `partial`,
+`rejected`, or `working`. `orders.price` is null for a market order.
+`trades.pnl` is null on `open` and required on `close`. `trades.fees` is
+the fee for that row's event.
+
+Column order is the DDL order. `PRAGMA table_info` after startup matches
+it. These index names are created on every open.
+
+#### Migration
+
+Migration is idempotent and keeps rows. It runs inside `Storage` after
+`CREATE TABLE IF NOT EXISTS`, in one transaction, with
+`PRAGMA foreign_keys=OFF` before `BEGIN` and `ON` after `COMMIT`. A
+leftover `ticks_new`, `orders_new`, or `trades_new` from a crashed attempt
+is dropped at the start of that transaction.
+
+Recognize a table by its column-name list, in order:
+
+| Table | Already migrated | Pre-migration |
+| --- | --- | --- |
+| `ticks` | `ts`, `pair`, `leading_symbol`, `trailing_symbol`, `leading_price`, `trailing_price`, `ratio` | `ts`, `hydroxide_symbol`, `carbonate_symbol`, `hydroxide_price`, `carbonate_price`, `lce` |
+| `orders` | `id`, `ts`, `pair`, `leg`, `symbol`, `direction`, `offset`, `volume`, `price`, `status` | `id`, `ts`, `leg`, `symbol`, `direction`, `offset`, `volume`, `price`, `status` |
+| `trades` | `id`, `ts`, `pair`, `event`, `side`, `leading_lots`, `trailing_lots`, `leading_price`, `trailing_price`, `ratio`, `pnl`, `fees` | `id`, `ts`, `event`, `side`, `lots`, `hydroxide_price`, `carbonate_price`, `lce`, `pnl`, and the same list with `fees` last |
+| `fills` | `id`, `order_id`, `ts`, `symbol`, `price`, `volume` | same list; do not rebuild |
+
+A migrated table is left alone. A pre-migration table is rebuilt into
+`*_new`, then the old table is dropped and the new one renamed. Any other
+column list raises `StorageError` with the table name and the names
+found. `fills` that do not match raise the same way. The second startup
+sees the new lists and writes nothing.
+
+Copy rules:
+
+- Every row is copied. `orders.id` and `trades.id` stay the same so
+  `fills.order_id` still matches. Tick timestamps and prices are copied
+  unchanged. `lce` is copied into `ratio` and is not recomputed.
+- `pair` on every copied row is `lithium hydroxide / lithium carbonate`.
+  The constant is `LEGACY_PAIR_NAME` in `eagle/storage.py`.
+- `hydroxide_symbol` → `leading_symbol`, `carbonate_symbol` →
+  `trailing_symbol`, `hydroxide_price` → `leading_price`,
+  `carbonate_price` → `trailing_price`.
+- `lots` is copied into both `leading_lots` and `trailing_lots`.
+- `long_hydroxide` → `long_leading`, `short_hydroxide` → `short_leading`.
+  Any other `side` raises `StorageError` (`trades row {id} has unknown side {side}`) before commit.
+- `hydroxide` → `leading`, `carbonate` → `trailing`. Any other `leg`
+  raises `StorageError` (`orders row {id} has unknown leg {leg}`) before commit.
+- A pre-fees `trades` table copies `fees` as `0`. Stored `pnl` is copied
+  and not recomputed.
+
+Indexes are created with `IF NOT EXISTS` after the rebuild, on a fresh
+database as well.
+
+`Storage.open_position(pair: str) -> StoredPosition | None` replays one
+pair. `StoredPosition` fields are `pair`, `side`, `leading_lots`,
+`trailing_lots`, `leading_price`, `trailing_price`, `ratio`, `ts`,
+`fees`. There is no zero-argument `open_position`. The walk is `ORDER BY id`
+for that pair. A second `open` before a `close`, a `close` while flat, or
+a `close` whose `side` differs from the open raises `StorageError`. The
+returned object is the unmatched open. `None` means flat.
+
+### Queries
+
+Bind `:pair` to `ContractPair.name`. One dict entry covers every `:pair`
+in the statement. Do not interpolate the name into the SQL text.
+
+(a) Recent ticks. Full append-only history for that pair, oldest first.
+The last row is the latest stored poll. Do not add a default `LIMIT`.
+
+```sql
+SELECT ts, pair, leading_symbol, trailing_symbol, leading_price, trailing_price, ratio
+FROM ticks
+WHERE pair = :pair
+ORDER BY ts ASC;
+```
+
+(b) Trades for that pair, oldest first.
+
+```sql
+SELECT id, ts, pair, event, side, leading_lots, trailing_lots,
+       leading_price, trailing_price, ratio, pnl, fees
+FROM trades
+WHERE pair = :pair
+ORDER BY ts ASC, id ASC;
+```
+
+The `pair` predicate stays. Optional filters are extra `AND` clauses:
+
+| Filter | Clause |
+| --- | --- |
+| inclusive Beijing start date `YYYY-MM-DD` | `beijing_date(ts) >= :start` |
+| inclusive Beijing end date `YYYY-MM-DD` | `beijing_date(ts) <= :end` |
+| full timestamp start | `ts >= :start` |
+| full timestamp end | `ts <= :end` |
+| side | `side = :side` with `long_leading` or `short_leading` |
+| event | `event = :event` with `open` or `close` |
+
+`beijing_date` is the function the dashboard registers on its read-only
+connection. The engine does not create it. A date is `YYYY-MM-DD`.
+Anything else is a timestamp compare on the stored `ts` text.
+
+(c) Current position for that pair. No positions table. The row is the
+open trade after the latest close, or no row when the pair is flat.
+Entry prices, lots, side, ratio, timestamp, and open fees are the columns
+on that open row.
+
+```sql
+SELECT id, ts, pair, side, leading_lots, trailing_lots,
+       leading_price, trailing_price, ratio, fees
+FROM trades
+WHERE pair = :pair
+  AND event = 'open'
+  AND id > IFNULL(
+        (SELECT MAX(id) FROM trades WHERE pair = :pair AND event = 'close'),
+        0
+      )
+ORDER BY id DESC
+LIMIT 1;
+```
+
+No row means flat. The dashboard uses this statement and does not raise
+when the log is corrupt. `Storage.open_position(pair)` is the writer-side
+replay and does raise. On a well-formed log both return the same open, or
+both report flat.
+
+Orders for a pair, when a reader needs them:
+
+```sql
+SELECT id, ts, pair, leg, symbol, direction, offset, volume, price, status
+FROM orders
+WHERE pair = :pair
+ORDER BY id ASC;
+```
+
+### Values the engine writes
+
+`ratio` is leading last / trailing last. A missing, non-positive, or
+non-finite last on either leg skips that pair for that poll. No tick is
+written. Other pairs still run. The stored `ratio` is the float of that
+decimal ratio, the same conversion today's `lce` column uses. Threshold
+checks stay on the decimal values, so a tolerance of `0.002` includes a
+ratio of `0.902`.
+
+| Position | Condition | Action |
+| --- | --- | --- |
+| flat | `ratio < open_low` | Buy leading, sell trailing (`long_leading`) |
+| flat | `ratio > open_high` | Sell leading, buy trailing (`short_leading`) |
+| flat | otherwise | Hold |
+| long or short | `abs(ratio - close_target) <= close_tolerance` | Close both legs |
+| long or short | otherwise | Hold |
+
+Equality at `open_low` or `open_high` does not open. Equality at the
+tolerance does close. An open signal while that pair is already open does
+not add and does not flip. One poll does one thing per pair. Pairs do not
+share a position. The close uses `leading_lots` and `trailing_lots` from
+the open row when the config lots have since changed.
+
+`long_leading` close is sell leading and buy trailing. `short_leading`
+close is the opposite. Offsets stay `OPEN` and `CLOSE`.
+
+Per leg, at the trade-row last price:
+
+```text
+fixed: lots * fee_per_lot
+rate:  lots * price * lot_size * rate
+```
+
+`trades.fees` is the sum of the two legs for that event. The open row
+stores its open fees and a null `pnl`. The close row stores its close
+fees. Same-day is still the Beijing calendar date of the two timestamps,
+through `Asia/Shanghai`. A Friday 21:00 open and a Saturday 02:00 close
+are different Beijing dates and pay `close_overnight`. The session's
+start weekday does not choose the fee.
+
+Gross PnL uses each leg's lots from the open row and each leg's
+`lot_size` from the pair config loaded in that process at close time.
+Open fees subtracted on the close are the amount stored on the open row.
+
+```text
+long_leading:
+  (exit_leading - entry_leading) * leading_lots * leading_lot_size
+  + (entry_trailing - exit_trailing) * trailing_lots * trailing_lot_size
+short_leading:
+  (entry_leading - exit_leading) * leading_lots * leading_lot_size
+  + (exit_trailing - entry_trailing) * trailing_lots * trailing_lot_size
+net: gross - open fees - close fees
+```
+
+Entry and exit prices on the trade row are the last prices that produced
+the signal. `fills` stores execution prices. Fee amounts use the trade-row
+prices. A limit price does not replace them.
+
+Limit pricing is unchanged, per leg. `BUY` uses `ask_price1`. `SELL` uses
+`bid_price1`. If that side is missing, non-finite, or not positive, the
+limit is the last price and the log warns with the pair name, the symbol,
+and the side (`BUY`/`ask` or `SELL`/`bid`). `order_type: market` sends no
+price.
+
+Restart reads each pair's trade log and will not open a second position
+when that pair's last trade is an unmatched open. It does not ask the
+broker.
+
+Decision, skip, order, and idle log lines include the pair name as
+`pair={name}` with the exact key. The idle line still contains
+`idle outside GFEX session`.
+
+Live orders still require `mode: live`, `live_trading_confirmed: true`,
+and a terminal startup line that is exactly `YES`. Anything else uses
+`TqSim`. Placeholder credentials are still rejected when live is armed.
+Passwords are not logged.
+
+Sim and backtest write this same schema. One shared poll interval
+(`market.poll_interval_seconds`) waits once, then each open pair is
+evaluated from the quotes already subscribed.
+
+### Dashboard imports that stay
+
+`eagle/dashboard/seed.py` and `tests/dashboard` import the names below.
+This slice does not change that package, so these signatures stay and
+keep the hydroxide/carbonate behavior. New per-leg math is separate
+functions. The engine path uses the new ones.
+
+```python
+def example_fees() -> FeesConfig: ...
+
+def spread_fees(
+    fees: FeesConfig,
+    kind: str,
+    lots: int,
+    hydroxide_price: float,
+    carbonate_price: float,
+) -> float: ...
+
+def trade_pnl(
+    side: str,
+    lots: int,
+    entry_hydroxide: float,
+    entry_carbonate: float,
+    exit_hydroxide: float,
+    exit_carbonate: float,
+) -> float: ...
+```
+
+`example_fees` still returns `FeesConfig` with `hydroxide` and
+`carbonate`, each `mode='rate'`, `lot_size=1`, `open=0.0004`,
+`close_today=0.0`, `close_overnight=0.0004`. `spread_fees` still sums
+those two legs at one shared `lots`. `trade_pnl` still accepts
+`long_hydroxide` and `short_hydroxide` and still multiplies the price
+difference by that shared `lots` with an implicit lot size of 1.
+`close_fee_kind` and `net_pnl` stay as they are.
+
+The new engine helpers, also fixed:
+
+```python
+LONG_LEADING = "long_leading"
+SHORT_LEADING = "short_leading"
+
+def price_ratio(leading_price: float, trailing_price: float) -> Decimal: ...
+
+def pair_pnl(
+    side: str,
+    leading_lots: int,
+    trailing_lots: int,
+    leading_lot_size: float,
+    trailing_lot_size: float,
+    entry_leading: float,
+    entry_trailing: float,
+    exit_leading: float,
+    exit_trailing: float,
+) -> float: ...
+
+def pair_fees(
+    leading: LegFees,
+    trailing: LegFees,
+    kind: str,
+    leading_lots: int,
+    trailing_lots: int,
+    leading_price: float,
+    trailing_price: float,
+) -> float: ...
+```
+
+`price_ratio` is leading / trailing and rejects a non-positive or
+non-finite price. `pair_pnl` implements the gross formula above for
+`long_leading` and `short_leading`. `pair_fees` sums `leg_fee` for each
+leg at that leg's lots, price, and `LegFees`. `kind` remains `open`,
+`close_today`, or `close_overnight`.
