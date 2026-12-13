@@ -33,7 +33,7 @@ def resolve_config(explicit: str | None) -> Path:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Eagle LCE real-time dashboard")
+    parser = argparse.ArgumentParser(description="Eagle price-ratio dashboard")
     parser.add_argument(
         "--config",
         default=None,

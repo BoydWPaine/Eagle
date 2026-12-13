@@ -3,13 +3,14 @@
 The Dash layout does not live here. Callers pass a path to config.yaml.
 Relative ``storage.db_path`` values resolve against the config file's directory.
 
-Config keys this module reads:
+Config keys this module reads itself:
 
 * ``storage.db_path``
-* ``lce.open_low`` (default 0.85)
-* ``lce.close_target`` (default 0.90)
-* ``lce.open_high`` (default 0.95)
 * ``dashboard.poll_interval_seconds``
+
+Pair names, legs, price-ratio thresholds, and sessions come from
+``eagle.config.load_contract_pairs``. This module does not read ``lce``,
+``contracts``, top-level ``lots``, or top-level ``fees``.
 """
 
 from __future__ import annotations
@@ -18,60 +19,106 @@ import json
 import math
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
 import pandas as pd
 import yaml
 
+from eagle.config import ContractPair, load_contract_pairs
 from eagle.dashboard.time import beijing_date, format_beijing
+from eagle.sessions import SessionsConfig, is_open
 
 TICK_COLUMNS = (
     "ts",
-    "hydroxide_symbol",
-    "carbonate_symbol",
-    "hydroxide_price",
-    "carbonate_price",
-    "lce",
+    "pair",
+    "leading_symbol",
+    "trailing_symbol",
+    "leading_price",
+    "trailing_price",
+    "ratio",
 )
 
 TRADE_COLUMNS = (
     "id",
     "ts",
+    "pair",
     "event",
     "side",
-    "lots",
-    "hydroxide_price",
-    "carbonate_price",
-    "lce",
+    "leading_lots",
+    "trailing_lots",
+    "leading_price",
+    "trailing_price",
+    "ratio",
     "pnl",
     "fees",
 )
 
-TRADE_SIDES = ("long_hydroxide", "short_hydroxide")
+TRADE_SIDES = ("long_leading", "short_leading")
 TRADE_EVENTS = ("open", "close")
 
-# Used when config.yaml omits the lce threshold keys.
-DEFAULT_OPEN_LOW = 0.85
-DEFAULT_CLOSE_TARGET = 0.90
-DEFAULT_OPEN_HIGH = 0.95
+# Verbatim per-pair statements from the dashboard data contract.
+_TICKS_SQL = """
+SELECT ts, pair, leading_symbol, trailing_symbol, leading_price, trailing_price, ratio
+FROM ticks
+WHERE pair = :pair
+ORDER BY ts ASC
+"""
 
-_TABLES = {"ticks": TICK_COLUMNS, "trades": TRADE_COLUMNS}
+_TRADES_SQL = """
+SELECT id, ts, pair, event, side, leading_lots, trailing_lots,
+       leading_price, trailing_price, ratio, pnl, fees
+FROM trades
+WHERE pair = :pair
+ORDER BY ts ASC, id ASC
+"""
+
+_POSITION_SQL = """
+SELECT id, ts, pair, side, leading_lots, trailing_lots,
+       leading_price, trailing_price, ratio, fees
+FROM trades
+WHERE pair = :pair
+  AND event = 'open'
+  AND id > IFNULL(
+        (SELECT MAX(id) FROM trades WHERE pair = :pair AND event = 'close'),
+        0
+      )
+ORDER BY id DESC
+LIMIT 1
+"""
 
 
 @dataclass(frozen=True)
 class DashboardConfig:
-    """Settings the dashboard needs from config.yaml."""
+    """Settings the dashboard needs from a config file."""
 
     db_path: Path
-    open_low: float
-    close_target: float
-    open_high: float
     poll_interval_ms: int
+    pairs: tuple[ContractPair, ...]
+
+
+@dataclass(frozen=True)
+class OpenPosition:
+    """The unmatched open for one pair, or absent when that pair is flat."""
+
+    ts: str
+    pair: str
+    side: str
+    leading_lots: int
+    trailing_lots: int
+    leading_price: float
+    trailing_price: float
+    ratio: float
+    fees: float
 
 
 def load_config(path: str | Path) -> DashboardConfig:
-    """Load dashboard settings from a YAML file."""
+    """Load dashboard settings from a YAML file.
+
+    Pairs come from ``load_contract_pairs`` in file order. Storage and the
+    poll interval are read here. Thresholds are each pair's ``price_ratio``.
+    """
     config_path = Path(path)
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
     if not isinstance(raw, dict):
@@ -88,42 +135,66 @@ def load_config(path: str | Path) -> DashboardConfig:
             "and dashboard.poll_interval_seconds"
         ) from exc
 
-    lce = raw.get("lce") or {}
-    if not isinstance(lce, dict):
-        raise TypeError("lce must be a mapping")
-
     try:
-        open_low = _threshold(lce, "open_low", DEFAULT_OPEN_LOW)
-        close_target = _threshold(lce, "close_target", DEFAULT_CLOSE_TARGET)
-        open_high = _threshold(lce, "open_high", DEFAULT_OPEN_HIGH)
         poll_seconds = float(poll_raw)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError("lce thresholds and poll interval must be numbers") from exc
-
-    if not (math.isfinite(open_low) and math.isfinite(close_target) and math.isfinite(open_high)):
-        raise ValueError("lce thresholds must be finite numbers")
-    if not open_low < close_target < open_high:
-        raise ValueError("lce thresholds must satisfy open_low < close_target < open_high")
-    if not math.isfinite(poll_seconds) or poll_seconds <= 0:
+        raise ValueError("dashboard.poll_interval_seconds must be a positive number") from exc
+    if isinstance(poll_raw, bool) or not math.isfinite(poll_seconds) or poll_seconds <= 0:
         raise ValueError("dashboard.poll_interval_seconds must be a positive number")
 
+    pairs = load_contract_pairs(config_path)
     db_path = Path(str(db_value))
     if not db_path.is_absolute():
         db_path = (config_path.resolve().parent / db_path).resolve()
 
     return DashboardConfig(
         db_path=db_path,
-        open_low=open_low,
-        close_target=close_target,
-        open_high=open_high,
         poll_interval_ms=round(poll_seconds * 1000),
+        pairs=pairs,
     )
 
 
-def _threshold(lce: dict[str, object], key: str, default: float) -> float:
-    if key not in lce:
-        return default
-    return float(lce[key])
+def session_state(sessions: SessionsConfig, now: datetime) -> str:
+    """``open`` or ``closed`` for this pair's schedule at ``now``.
+
+    ``now`` is a timezone-aware instant. The host zone is not used.
+    When enforcement is off, the clock state is still reported and the
+    label says so.
+    """
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    state = "open" if is_open(now, sessions) else "closed"
+    if not sessions.enforce:
+        return f"{state}, enforcement off"
+    return state
+
+
+def status_lines(
+    pair: ContractPair,
+    ticks: pd.DataFrame,
+    position: OpenPosition | None,
+    now: datetime,
+) -> list[str]:
+    """Current status for one pair: last quote, position, and session."""
+    if ticks.empty:
+        leading = f"Leading {pair.leading_leg.symbol} last —"
+        trailing = f"Trailing {pair.trailing_leg.symbol} last —"
+        ratio = "Price ratio —"
+    else:
+        last = ticks.iloc[-1]
+        leading = f"Leading {last['leading_symbol']} last {_price(last['leading_price'])}"
+        trailing = f"Trailing {last['trailing_symbol']} last {_price(last['trailing_price'])}"
+        ratio = f"Price ratio {_fixed(last['ratio'], 6)}"
+    if position is None:
+        held = "Position flat"
+    else:
+        held = (
+            f"Position {position.side} · "
+            f"leading {position.leading_lots} lots · "
+            f"trailing {position.trailing_lots} lots"
+        )
+    clock = session_state(pair.sessions, now)
+    return [leading, trailing, ratio, held, f"Session {clock}"]
 
 
 def connect_readonly(db_path: str | Path) -> sqlite3.Connection:
@@ -137,27 +208,28 @@ def connect_readonly(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
-def load_ticks(db_path: str | Path) -> pd.DataFrame:
-    """Return ticks ordered by timestamp. Missing table yields an empty frame."""
-    return _load(db_path, "ticks", "ORDER BY ts")
+def load_ticks(db_path: str | Path, pair: str) -> pd.DataFrame:
+    """Return one pair's ticks, oldest first. A missing table is empty."""
+    return _load(db_path, "ticks", _TICKS_SQL, {"pair": pair}, TICK_COLUMNS)
 
 
 def load_trades(
     db_path: str | Path,
+    pair: str,
     *,
     start: str | None = None,
     end: str | None = None,
     side: str | None = None,
     event: str | None = None,
 ) -> pd.DataFrame:
-    """Return trades, optionally filtered.
+    """Return one pair's trades, oldest first.
 
-    ``start`` and ``end`` accept a calendar date (``YYYY-MM-DD``) or a full
-    ISO-8601 timestamp. A date is an inclusive Beijing (Asia/Shanghai)
-    calendar day of ``ts``, the same day ``format_beijing`` shows. Either
-    bound may be omitted. A full timestamp compares the stored ``ts``
-    string. ``side`` is ``long_hydroxide`` or ``short_hydroxide``.
-    ``event`` is ``open`` or ``close``. ``None`` leaves that filter off.
+    ``pair`` is always bound. ``start`` and ``end`` accept a calendar date
+    (``YYYY-MM-DD``) or a full ISO-8601 timestamp. A date is an inclusive
+    Beijing (Asia/Shanghai) calendar day of ``ts``. Either bound may be
+    omitted. A full timestamp compares the stored ``ts`` string. ``side``
+    is ``long_leading`` or ``short_leading``. ``event`` is ``open`` or
+    ``close``. ``None`` leaves that filter off.
     """
     if side is not None and side not in TRADE_SIDES:
         raise ValueError(f"side must be one of {TRADE_SIDES}")
@@ -165,32 +237,59 @@ def load_trades(
         raise ValueError(f"event must be one of {TRADE_EVENTS}")
 
     clauses: list[str] = []
-    params: list[object] = []
-    # Calendar dates are inclusive Beijing days. Full timestamps compare stored text.
+    params: dict[str, object] = {"pair": pair}
     if start:
-        clauses.append("beijing_date(ts) >= ?" if _is_date(start) else "ts >= ?")
-        params.append(start)
+        clauses.append("beijing_date(ts) >= :start" if _is_date(start) else "ts >= :start")
+        params["start"] = start
     if end:
-        clauses.append("beijing_date(ts) <= ?" if _is_date(end) else "ts <= ?")
-        params.append(end)
+        clauses.append("beijing_date(ts) <= :end" if _is_date(end) else "ts <= :end")
+        params["end"] = end
     if side:
-        clauses.append("side = ?")
-        params.append(side)
+        clauses.append("side = :side")
+        params["side"] = side
     if event:
-        clauses.append("event = ?")
-        params.append(event)
+        clauses.append("event = :event")
+        params["event"] = event
 
-    suffix = "ORDER BY ts, id"
+    sql = _TRADES_SQL
     if clauses:
-        suffix = "WHERE " + " AND ".join(clauses) + " " + suffix
-    return _load(db_path, "trades", suffix, params)
+        sql = sql.replace("\nORDER BY", "\n  AND " + "\n  AND ".join(clauses) + "\nORDER BY", 1)
+    return _load(db_path, "trades", sql, params, TRADE_COLUMNS)
+
+
+def load_position(db_path: str | Path, pair: str) -> OpenPosition | None:
+    """Current position for one pair.
+
+    No positions table. The row is the open trade after the latest close.
+    No row means flat. A corrupt log does not raise.
+    """
+    conn = connect_readonly(db_path)
+    try:
+        if not _table_exists(conn, "trades"):
+            return None
+        row = conn.execute(_POSITION_SQL, {"pair": pair}).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return OpenPosition(
+        ts=str(row[1]),
+        pair=str(row[2]),
+        side=str(row[3]),
+        leading_lots=int(row[4]),
+        trailing_lots=int(row[5]),
+        leading_price=float(row[6]),
+        trailing_price=float(row[7]),
+        ratio=float(row[8]),
+        fees=float(row[9]),
+    )
 
 
 def trades_to_records(trades: pd.DataFrame) -> list[dict[str, object]]:
     """Table rows for the filtered trades.
 
     ``ts`` is Beijing time (``YYYY-MM-DD HH:MM:SS Beijing (UTC+8)``).
-    ``lce`` has six decimal places. ``fees`` and ``pnl`` have two.
+    ``ratio`` has six decimal places. ``fees`` and ``pnl`` have two.
     ``pnl`` is the stored net value; an open row stays ``None``.
     """
     frame = present_trades(trades)
@@ -218,10 +317,14 @@ def present_trades(trades: pd.DataFrame) -> pd.DataFrame:
     if frame.empty:
         return frame
     frame["ts"] = [format_beijing(value) for value in frame["ts"]]
-    frame["lce"] = [_fixed(value, 6) for value in frame["lce"]]
+    frame["ratio"] = [_fixed(value, 6) for value in frame["ratio"]]
     frame["fees"] = [_fixed(value, 2) for value in frame["fees"]]
     frame["pnl"] = [_present_pnl(value) for value in frame["pnl"]]
     return frame
+
+
+def _price(value: object) -> str:
+    return f"{float(value):,.2f}"
 
 
 def _fixed(value: object, places: int) -> str:
@@ -251,25 +354,20 @@ def _sql_beijing_date(value: object) -> str | None:
 def _load(
     db_path: str | Path,
     table: str,
-    suffix: str,
-    params: list[object] | None = None,
+    sql: str,
+    params: dict[str, object],
+    columns: tuple[str, ...],
 ) -> pd.DataFrame:
-    columns = _TABLES[table]
     conn = connect_readonly(db_path)
     try:
         if not _table_exists(conn, table):
             return pd.DataFrame(columns=list(columns))
-        sql = f"SELECT {', '.join(columns)} FROM {table} {suffix}"
-        query_params = params or []
-        if query_params:
-            frame = pd.read_sql_query(sql, conn, params=query_params)
-        else:
-            frame = pd.read_sql_query(sql, conn)
+        rows = conn.execute(sql, params).fetchall()
     finally:
         conn.close()
-    if frame.empty:
+    if not rows:
         return pd.DataFrame(columns=list(columns))
-    return frame
+    return pd.DataFrame.from_records(rows, columns=list(columns))
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:

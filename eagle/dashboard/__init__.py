@@ -1,1 +1,1 @@
-"""Real-time dashboard for the Eagle LCE arbitrage."""
+"""Real-time dashboard for Eagle contract-pair price ratios."""

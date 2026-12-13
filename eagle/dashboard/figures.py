@@ -1,9 +1,9 @@
 """Plotly figures for the Eagle dashboard.
 
 Charts take frames from the data layer. They do not open the database.
-Points are placed at sequential indexes so a closed GFEX session does not
-leave an empty stretch on the axis. Hover times are formatted here, in
-Python, and passed through as text.
+Points are placed at sequential indexes so a closed session does not leave
+an empty stretch on the axis. Hover times are formatted here, in Python,
+and passed through as text.
 """
 
 from __future__ import annotations
@@ -15,10 +15,10 @@ import plotly.graph_objects as go
 
 from eagle.dashboard.time import format_beijing, parse_utc
 
-# Open long_hydroxide, open short_hydroxide, and close are distinct on every chart.
+# Open long_leading, open short_leading, and close are distinct.
 _MARKERS = (
-    ("open", "long_hydroxide", "open long_hydroxide", "triangle-up", "green"),
-    ("open", "short_hydroxide", "open short_hydroxide", "triangle-down", "red"),
+    ("open", "long_leading", "open long_leading", "triangle-up", "green"),
+    ("open", "short_leading", "open short_leading", "triangle-down", "red"),
     ("close", None, "close", "x", "black"),
 )
 
@@ -26,7 +26,7 @@ _HOVER_TEMPLATE = "%{customdata}<br>%{y}<extra></extra>"
 
 
 def format_threshold(value: float) -> str:
-    """Print an LCE threshold with exactly four digits after the decimal.
+    """Print a price-ratio threshold with exactly four digits after the decimal.
 
     ``0.85`` is ``0.8500``, ``0.9`` is ``0.9000``, and ``0.95`` is ``0.9500``.
     The chart still draws the line at the raw value.
@@ -34,25 +34,7 @@ def format_threshold(value: float) -> str:
     return f"{value:.4f}"
 
 
-def hydroxide_figure(ticks: pd.DataFrame, trades: pd.DataFrame) -> go.Figure:
-    return _price_figure(
-        ticks,
-        trades,
-        y="hydroxide_price",
-        color="#1f77b4",
-    )
-
-
-def carbonate_figure(ticks: pd.DataFrame, trades: pd.DataFrame) -> go.Figure:
-    return _price_figure(
-        ticks,
-        trades,
-        y="carbonate_price",
-        color="#ff7f0e",
-    )
-
-
-def lce_figure(
+def ratio_figure(
     ticks: pd.DataFrame,
     trades: pd.DataFrame,
     *,
@@ -60,42 +42,27 @@ def lce_figure(
     close_target: float,
     open_high: float,
 ) -> go.Figure:
-    return _price_figure(
-        ticks,
-        trades,
-        y="lce",
-        color="#9467bd",
-        thresholds=(
-            ("open_low", open_low, "green", "bottom left"),
-            ("close_target", close_target, "#444444", "top left"),
-            ("open_high", open_high, "red", "top right"),
-        ),
-    )
-
-
-def _price_figure(
-    ticks: pd.DataFrame,
-    trades: pd.DataFrame,
-    *,
-    y: str,
-    color: str,
-    thresholds: tuple[tuple[str, float, str, str], ...] = (),
-) -> go.Figure:
+    """Price-ratio line for one pair, with that pair's threshold lines."""
     fig = go.Figure()
-    xs, ys, labels = _point_columns(ticks, y)
+    xs, ys, labels = _point_columns(ticks)
     fig.add_trace(
         go.Scatter(
             x=xs,
             y=ys,
             mode="lines",
-            name=y,
-            line={"color": color, "width": 2},
+            name="price ratio",
+            line={"color": "#9467bd", "width": 2},
             connectgaps=True,
             customdata=labels,
             hovertemplate=_HOVER_TEMPLATE,
         )
     )
-    _add_trade_markers(fig, ticks, trades, y)
+    _add_trade_markers(fig, ticks, trades)
+    thresholds = (
+        ("open_low", open_low, "green", "bottom left"),
+        ("close_target", close_target, "#444444", "top left"),
+        ("open_high", open_high, "red", "top right"),
+    )
     for label, value, line_color, position in thresholds:
         fig.add_hline(
             y=value,
@@ -133,17 +100,15 @@ def _price_figure(
         showspikes=False,
         title_text=None,
     )
-    # Prices are yuan; LCE is a ratio. Hover prints the number, not an SI prefix.
-    y_hover = ".6f" if y == "lce" else ",.2f"
-    fig.update_yaxes(showgrid=True, title_text=None, hoverformat=y_hover)
+    fig.update_yaxes(showgrid=True, title_text=None, hoverformat=".6f")
     return fig
 
 
-def _point_columns(ticks: pd.DataFrame, y: str) -> tuple[list[int], list[object], list[str]]:
+def _point_columns(ticks: pd.DataFrame) -> tuple[list[int], list[object], list[str]]:
     if ticks.empty:
         return [], [], []
     xs = list(range(len(ticks)))
-    ys = ticks[y].tolist()
+    ys = ticks["ratio"].tolist()
     labels = [format_beijing(ts) for ts in ticks["ts"].tolist()]
     return xs, ys, labels
 
@@ -157,12 +122,7 @@ def _index_by_instant(ticks: pd.DataFrame) -> dict[datetime, int]:
     return found
 
 
-def _add_trade_markers(
-    fig: go.Figure,
-    ticks: pd.DataFrame,
-    trades: pd.DataFrame,
-    y: str,
-) -> None:
+def _add_trade_markers(fig: go.Figure, ticks: pd.DataFrame, trades: pd.DataFrame) -> None:
     if trades.empty or ticks.empty:
         return
     positions = _index_by_instant(ticks)
@@ -181,7 +141,7 @@ def _add_trade_markers(
             if position is None:
                 continue
             xs.append(position)
-            ys.append(getattr(row, y))
+            ys.append(row.ratio)
             labels.append(format_beijing(row.ts))
         if not xs:
             continue
