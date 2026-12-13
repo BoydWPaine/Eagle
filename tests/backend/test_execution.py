@@ -69,24 +69,35 @@ broker:
   password: "secret"
 mode: {mode}
 live_trading_confirmed: {flag}
-contracts:
-  hydroxide_symbol: "GFEX.li2706"
-  carbonate_symbol: "GFEX.lc2609"
 storage:
   db_path: "{tmp_path / "eagle.sqlite3"}"
-fees:
-  hydroxide:
-    mode: fixed
-    lot_size: 1
-    open: 0
-    close_today: 0
-    close_overnight: 0
-  carbonate:
-    mode: fixed
-    lot_size: 1
-    open: 0
-    close_today: 0
-    close_overnight: 0
+contract_pairs:
+  - name: "lithium hydroxide / lithium carbonate"
+    leading_leg:
+      symbol: "GFEX.li2706"
+      lots: 2
+      fees:
+        mode: fixed
+        lot_size: 1
+        tick_size: 1
+        open: 0
+        close_today: 0
+        close_overnight: 0
+    trailing_leg:
+      symbol: "GFEX.lc2609"
+      lots: 2
+      fees:
+        mode: fixed
+        lot_size: 1
+        tick_size: 1
+        open: 0
+        close_today: 0
+        close_overnight: 0
+    price_ratio:
+      open_low: 0.85
+      open_high: 0.95
+      close_target: 0.90
+      close_tolerance: 0.002
 dashboard:
   poll_interval_seconds: 3
 """,

@@ -35,9 +35,10 @@ class SessionWindow(BaseModel):
         return _parse_hms(value)
 
     @model_validator(mode="after")
-    def _start_before_end(self) -> Self:
-        if self.start >= self.end:
-            raise ValueError("start must be before end")
+    def _start_not_equal_end(self) -> Self:
+        # start > end is an overnight window owned by the start weekday.
+        if self.start == self.end:
+            raise ValueError("start must not equal end")
         return self
 
 
@@ -84,20 +85,44 @@ class SessionsConfig(BaseModel):
     def _no_overlaps(self) -> Self:
         if not self.sessions:
             raise ValueError("sessions must not be empty")
-        ordered = sorted(self.sessions, key=lambda window: (window.start, window.end))
+        ranges: list[tuple[time, time]] = []
+        for window in self.sessions:
+            ranges.extend(_clock_ranges(window))
+        ordered = sorted(ranges)
         for index in range(len(ordered) - 1):
-            if ordered[index + 1].start <= ordered[index].end:
+            if ordered[index + 1][0] <= ordered[index][1]:
                 raise ValueError("sessions overlap")
         return self
 
 
+def _clock_ranges(window: SessionWindow) -> tuple[tuple[time, time], ...]:
+    """Inclusive clock ranges. An overnight window is evening plus next morning."""
+    if window.start <= window.end:
+        return ((window.start, window.end),)
+    return ((window.start, time(23, 59, 59)), (time(0, 0, 0), window.end))
+
+
 def is_open(now_utc: datetime, cfg: SessionsConfig) -> bool:
-    """True when `now_utc` falls inside a configured session, bounds inclusive."""
+    """True when `now_utc` falls inside a configured session, bounds inclusive.
+
+    A window with start > end belongs to the weekday it starts on. Friday
+    21:00:00–02:30:00 is open through Saturday 02:30:00 when Friday is listed.
+    """
     moment = _in_zone(now_utc, cfg)
-    if WEEKDAYS[moment.weekday()] not in cfg.weekdays:
-        return False
+    today = WEEKDAYS[moment.weekday()]
+    yesterday = WEEKDAYS[(moment.date() - timedelta(days=1)).weekday()]
     clock = moment.time()
-    return any(window.start <= clock <= window.end for window in cfg.sessions)
+    allowed = set(cfg.weekdays)
+    for window in cfg.sessions:
+        if window.start <= window.end:
+            if today in allowed and window.start <= clock <= window.end:
+                return True
+            continue
+        if today in allowed and clock >= window.start:
+            return True
+        if yesterday in allowed and clock <= window.end:
+            return True
+    return False
 
 
 def next_open(now_utc: datetime, cfg: SessionsConfig) -> datetime:

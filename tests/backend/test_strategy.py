@@ -11,16 +11,20 @@ from eagle.strategy import (
     CLOSE,
     HOLD,
     LONG_HYDROXIDE,
+    LONG_LEADING,
     OFFSET_CLOSE,
     OFFSET_OPEN,
     OPEN,
     SELL,
     SHORT_HYDROXIDE,
+    SHORT_LEADING,
     StrategyParams,
     compute_lce,
     decide,
     lce_ratio,
     leg_instructions,
+    pair_pnl,
+    price_ratio,
     trade_pnl,
 )
 
@@ -35,27 +39,27 @@ PARAMS = StrategyParams(
 @pytest.mark.parametrize(
     ("side", "lce", "action", "result_side"),
     [
-        ("flat", 0.84, OPEN, LONG_HYDROXIDE),
-        ("flat", 0.96, OPEN, SHORT_HYDROXIDE),
-        (LONG_HYDROXIDE, 0.90, CLOSE, LONG_HYDROXIDE),
-        (SHORT_HYDROXIDE, 0.901, CLOSE, SHORT_HYDROXIDE),
-        (LONG_HYDROXIDE, 0.902, CLOSE, LONG_HYDROXIDE),
-        (SHORT_HYDROXIDE, 0.898, CLOSE, SHORT_HYDROXIDE),
-        (LONG_HYDROXIDE, 0.88, HOLD, LONG_HYDROXIDE),
-        (SHORT_HYDROXIDE, 0.93, HOLD, SHORT_HYDROXIDE),
+        ("flat", 0.84, OPEN, LONG_LEADING),
+        ("flat", 0.96, OPEN, SHORT_LEADING),
+        (LONG_LEADING, 0.90, CLOSE, LONG_LEADING),
+        (SHORT_LEADING, 0.901, CLOSE, SHORT_LEADING),
+        (LONG_LEADING, 0.902, CLOSE, LONG_LEADING),
+        (SHORT_LEADING, 0.898, CLOSE, SHORT_LEADING),
+        (LONG_LEADING, 0.88, HOLD, LONG_LEADING),
+        (SHORT_LEADING, 0.93, HOLD, SHORT_LEADING),
         ("flat", 0.90, HOLD, None),
         ("flat", 0.86, HOLD, None),
         ("flat", 0.94, HOLD, None),
         ("flat", 0.85, HOLD, None),
         ("flat", 0.95, HOLD, None),
-        ("flat", math.nextafter(0.85, 0.0), OPEN, LONG_HYDROXIDE),
-        ("flat", math.nextafter(0.95, 2.0), OPEN, SHORT_HYDROXIDE),
-        (LONG_HYDROXIDE, 0.80, HOLD, LONG_HYDROXIDE),
-        (SHORT_HYDROXIDE, 1.10, HOLD, SHORT_HYDROXIDE),
-        (LONG_HYDROXIDE, 0.99, HOLD, LONG_HYDROXIDE),
-        (SHORT_HYDROXIDE, 0.80, HOLD, SHORT_HYDROXIDE),
-        (LONG_HYDROXIDE, 0.903, HOLD, LONG_HYDROXIDE),
-        (SHORT_HYDROXIDE, 0.897, HOLD, SHORT_HYDROXIDE),
+        ("flat", math.nextafter(0.85, 0.0), OPEN, LONG_LEADING),
+        ("flat", math.nextafter(0.95, 2.0), OPEN, SHORT_LEADING),
+        (LONG_LEADING, 0.80, HOLD, LONG_LEADING),
+        (SHORT_LEADING, 1.10, HOLD, SHORT_LEADING),
+        (LONG_LEADING, 0.99, HOLD, LONG_LEADING),
+        (SHORT_LEADING, 0.80, HOLD, SHORT_LEADING),
+        (LONG_LEADING, 0.903, HOLD, LONG_LEADING),
+        (SHORT_LEADING, 0.897, HOLD, SHORT_LEADING),
     ],
 )
 def test_state_machine(side, lce, action, result_side):
@@ -67,13 +71,14 @@ def test_state_machine(side, lce, action, result_side):
 def test_price_ratio_boundaries_use_decimal_tolerance():
     assert decide("flat", lce_ratio(85000, 100000), PARAMS).action == HOLD
     assert decide("flat", lce_ratio(84980, 100000), PARAMS).action == OPEN
-    assert decide("flat", lce_ratio(84980, 100000), PARAMS).side == LONG_HYDROXIDE
+    assert decide("flat", lce_ratio(84980, 100000), PARAMS).side == LONG_LEADING
     assert decide("flat", lce_ratio(95000, 100000), PARAMS).action == HOLD
     opened = decide("flat", lce_ratio(95020, 100000), PARAMS)
     assert opened.action == OPEN
-    assert opened.side == SHORT_HYDROXIDE
-    assert decide(LONG_HYDROXIDE, lce_ratio(90200, 100000), PARAMS).action == CLOSE
-    assert decide(LONG_HYDROXIDE, lce_ratio(90220, 100000), PARAMS).action == HOLD
+    assert opened.side == SHORT_LEADING
+    assert decide(LONG_LEADING, lce_ratio(90200, 100000), PARAMS).action == CLOSE
+    assert decide(LONG_LEADING, lce_ratio(90220, 100000), PARAMS).action == HOLD
+    assert float(price_ratio(80000, 100000)) == 0.8
 
 
 def test_compute_lce_is_hydroxide_over_carbonate():
@@ -106,28 +111,29 @@ def test_unknown_side_is_rejected():
 @pytest.mark.parametrize(
     ("action", "side", "hydroxide", "carbonate"),
     [
-        (OPEN, LONG_HYDROXIDE, (BUY, OFFSET_OPEN), (SELL, OFFSET_OPEN)),
-        (OPEN, SHORT_HYDROXIDE, (SELL, OFFSET_OPEN), (BUY, OFFSET_OPEN)),
-        (CLOSE, LONG_HYDROXIDE, (SELL, OFFSET_CLOSE), (BUY, OFFSET_CLOSE)),
-        (CLOSE, SHORT_HYDROXIDE, (BUY, OFFSET_CLOSE), (SELL, OFFSET_CLOSE)),
+        (OPEN, LONG_LEADING, (BUY, OFFSET_OPEN), (SELL, OFFSET_OPEN)),
+        (OPEN, SHORT_LEADING, (SELL, OFFSET_OPEN), (BUY, OFFSET_OPEN)),
+        (CLOSE, LONG_LEADING, (SELL, OFFSET_CLOSE), (BUY, OFFSET_CLOSE)),
+        (CLOSE, SHORT_LEADING, (BUY, OFFSET_CLOSE), (SELL, OFFSET_CLOSE)),
     ],
 )
-def test_legs_match_and_use_the_same_lots(action, side, hydroxide, carbonate):
-    hydroxide_leg, carbonate_leg = leg_instructions(action, side, 2)
-    assert (hydroxide_leg.direction, hydroxide_leg.offset) == hydroxide
-    assert (carbonate_leg.direction, carbonate_leg.offset) == carbonate
-    assert hydroxide_leg.volume == carbonate_leg.volume == 2
-    assert hydroxide_leg.leg == "hydroxide"
-    assert carbonate_leg.leg == "carbonate"
+def test_legs_match_and_use_each_legs_lots(action, side, hydroxide, carbonate):
+    leading_leg, trailing_leg = leg_instructions(action, side, 1, 2)
+    assert (leading_leg.direction, leading_leg.offset) == hydroxide
+    assert (trailing_leg.direction, trailing_leg.offset) == carbonate
+    assert leading_leg.volume == 1
+    assert trailing_leg.volume == 2
+    assert leading_leg.leg == "leading"
+    assert trailing_leg.leg == "trailing"
 
 
 def test_leg_instructions_reject_hold_and_bad_lots():
     with pytest.raises(ValueError):
-        leg_instructions(HOLD, LONG_HYDROXIDE, 2)
+        leg_instructions(HOLD, LONG_LEADING, 2, 2)
     with pytest.raises(ValueError):
-        leg_instructions(OPEN, LONG_HYDROXIDE, 0)
+        leg_instructions(OPEN, LONG_LEADING, 0, 2)
     with pytest.raises(ValueError):
-        leg_instructions(OPEN, LONG_HYDROXIDE, True)
+        leg_instructions(OPEN, LONG_LEADING, True, 2)
 
 
 def test_trade_pnl_for_both_sides():
@@ -140,3 +146,12 @@ def test_trade_pnl_for_both_sides():
 def test_trade_pnl_rejects_a_flat_side():
     with pytest.raises(ValueError):
         trade_pnl("flat", 1, 1, 1, 1, 1)
+
+
+def test_pair_pnl_uses_each_legs_lots_and_lot_size():
+    # long leading: leading gains 10 * 1 lot * 1000; trailing gains 5 * 2 lots * 1000.
+    assert pair_pnl(LONG_LEADING, 1, 2, 1000, 1000, 400, 500, 410, 495) == 20000
+    # short leading: leading sold at 410 bought back at 400; trailing bought at 500 sold at 495.
+    assert pair_pnl(SHORT_LEADING, 1, 2, 1000, 1000, 410, 500, 400, 495) == 0
+    with pytest.raises(ValueError):
+        pair_pnl(LONG_HYDROXIDE, 1, 2, 1, 1, 1, 1, 1, 1)

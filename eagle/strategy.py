@@ -12,14 +12,20 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 FLAT = "flat"
+LONG_LEADING = "long_leading"
+SHORT_LEADING = "short_leading"
+SIDES = (FLAT, LONG_LEADING, SHORT_LEADING)
+
+# Kept for trade_pnl. The dashboard seed still prices the old hydroxide book.
 LONG_HYDROXIDE = "long_hydroxide"
 SHORT_HYDROXIDE = "short_hydroxide"
-SIDES = (FLAT, LONG_HYDROXIDE, SHORT_HYDROXIDE)
 
 HOLD = "hold"
 OPEN = "open"
 CLOSE = "close"
 
+LEADING = "leading"
+TRAILING = "trailing"
 HYDROXIDE = "hydroxide"
 CARBONATE = "carbonate"
 BUY = "BUY"
@@ -62,13 +68,18 @@ def _decimal(value: float | Decimal) -> Decimal:
     return Decimal(str(value))
 
 
+def price_ratio(leading_price: float, trailing_price: float) -> Decimal:
+    """Return leading last / trailing last as a Decimal ratio."""
+    leading = _decimal(leading_price)
+    trailing = _decimal(trailing_price)
+    if leading <= 0 or trailing <= 0:
+        raise ValueError("leading and trailing prices must be positive")
+    return leading / trailing
+
+
 def lce_ratio(hydroxide_price: float, carbonate_price: float) -> Decimal:
     """Return hydroxide / carbonate as a Decimal ratio."""
-    hydroxide = _decimal(hydroxide_price)
-    carbonate = _decimal(carbonate_price)
-    if hydroxide <= 0 or carbonate <= 0:
-        raise ValueError("hydroxide and carbonate prices must be positive")
-    return hydroxide / carbonate
+    return price_ratio(hydroxide_price, carbonate_price)
 
 
 def compute_lce(hydroxide_price: float, carbonate_price: float) -> float:
@@ -78,56 +89,103 @@ def compute_lce(hydroxide_price: float, carbonate_price: float) -> float:
 
 def decide(
     side: str,
-    lce: float | Decimal,
+    ratio: float | Decimal,
     params: StrategyParams,
 ) -> Decision:
-    """Choose hold, open, or close. At most one position is ever open.
+    """Choose hold, open, or close. At most one position is ever open per pair.
 
-    Flat and LCE < open_low opens long_hydroxide (buy hydroxide, sell carbonate).
-    Flat and LCE > open_high opens short_hydroxide.
-    In a position, |LCE - close_target| <= close_tolerance closes both legs.
+    Flat and ratio < open_low opens long_leading (buy leading, sell trailing).
+    Flat and ratio > open_high opens short_leading.
+    In a position, |ratio - close_target| <= close_tolerance closes both legs.
     Every other case holds, including another open signal while a position
-    is already open.
+    is already open. Equality at the open bounds does not open.
     """
     if side not in SIDES:
         raise ValueError(f"unknown position side: {side}")
-    ratio = _decimal(lce)
+    value = _decimal(ratio)
     if side != FLAT:
-        distance = abs(ratio - _decimal(params.close_target))
+        distance = abs(value - _decimal(params.close_target))
         if distance <= _decimal(params.close_tolerance):
             return Decision(CLOSE, side)
         return Decision(HOLD, side)
-    if ratio < _decimal(params.open_low):
-        return Decision(OPEN, LONG_HYDROXIDE)
-    if ratio > _decimal(params.open_high):
-        return Decision(OPEN, SHORT_HYDROXIDE)
+    if value < _decimal(params.open_low):
+        return Decision(OPEN, LONG_LEADING)
+    if value > _decimal(params.open_high):
+        return Decision(OPEN, SHORT_LEADING)
     return Decision(HOLD, None)
 
 
-def leg_instructions(action: str, side: str, lots: int) -> tuple[LegInstruction, LegInstruction]:
-    """Build the two equal-size leg orders for an open or a close."""
-    if isinstance(lots, bool) or not isinstance(lots, int) or lots < 1:
-        raise ValueError("lots must be a positive integer")
+def _lots(value: int, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{label} must be a positive integer")
+    return value
+
+
+def leg_instructions(
+    action: str,
+    side: str,
+    leading_lots: int,
+    trailing_lots: int,
+) -> tuple[LegInstruction, LegInstruction]:
+    """Build the two leg orders for an open or a close."""
+    _lots(leading_lots, "leading_lots")
+    _lots(trailing_lots, "trailing_lots")
     if action not in (OPEN, CLOSE):
         raise ValueError(f"no orders for action {action}")
-    if side not in (LONG_HYDROXIDE, SHORT_HYDROXIDE):
+    if side not in (LONG_LEADING, SHORT_LEADING):
         raise ValueError(f"no orders for side {side}")
-    if action == OPEN and side == LONG_HYDROXIDE:
-        hydroxide = (BUY, OFFSET_OPEN)
-        carbonate = (SELL, OFFSET_OPEN)
-    elif action == OPEN and side == SHORT_HYDROXIDE:
-        hydroxide = (SELL, OFFSET_OPEN)
-        carbonate = (BUY, OFFSET_OPEN)
-    elif action == CLOSE and side == LONG_HYDROXIDE:
-        hydroxide = (SELL, OFFSET_CLOSE)
-        carbonate = (BUY, OFFSET_CLOSE)
+    if action == OPEN and side == LONG_LEADING:
+        leading = (BUY, OFFSET_OPEN)
+        trailing = (SELL, OFFSET_OPEN)
+    elif action == OPEN and side == SHORT_LEADING:
+        leading = (SELL, OFFSET_OPEN)
+        trailing = (BUY, OFFSET_OPEN)
+    elif action == CLOSE and side == LONG_LEADING:
+        leading = (SELL, OFFSET_CLOSE)
+        trailing = (BUY, OFFSET_CLOSE)
     else:
-        hydroxide = (BUY, OFFSET_CLOSE)
-        carbonate = (SELL, OFFSET_CLOSE)
+        leading = (BUY, OFFSET_CLOSE)
+        trailing = (SELL, OFFSET_CLOSE)
     return (
-        LegInstruction(HYDROXIDE, hydroxide[0], hydroxide[1], lots),
-        LegInstruction(CARBONATE, carbonate[0], carbonate[1], lots),
+        LegInstruction(LEADING, leading[0], leading[1], leading_lots),
+        LegInstruction(TRAILING, trailing[0], trailing[1], trailing_lots),
     )
+
+
+def pair_pnl(
+    side: str,
+    leading_lots: int,
+    trailing_lots: int,
+    leading_lot_size: float,
+    trailing_lot_size: float,
+    entry_leading: float,
+    entry_trailing: float,
+    exit_leading: float,
+    exit_trailing: float,
+) -> float:
+    """Gross spread PnL in CNY, before fees.
+
+    Each leg uses its own lots and lot_size. Slippage is not included.
+    The close row stores this gross minus the open fees and the close fees.
+    """
+    _lots(leading_lots, "leading_lots")
+    _lots(trailing_lots, "trailing_lots")
+    leading_size = _decimal(leading_lot_size)
+    trailing_size = _decimal(trailing_lot_size)
+    if leading_size <= 0 or trailing_size <= 0:
+        raise ValueError("lot_size must be greater than 0")
+    if side == LONG_LEADING:
+        sign_leading = 1
+    elif side == SHORT_LEADING:
+        sign_leading = -1
+    else:
+        raise ValueError(f"cannot price side {side}")
+    sign_trailing = -sign_leading
+    leading = sign_leading * (exit_leading - entry_leading) * leading_lots * float(leading_size)
+    trailing = (
+        sign_trailing * (exit_trailing - entry_trailing) * trailing_lots * float(trailing_size)
+    )
+    return leading + trailing
 
 
 def trade_pnl(

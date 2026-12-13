@@ -4,8 +4,8 @@
 # The engine and the dashboard read this same file.
 
 tqsdk:
-  user: "YOUR_TQSDK_USER"
-  password: "YOUR_TQSDK_PASSWORD"
+  user: "YOUR_TQ_USER"
+  password: "YOUR_TQ_PASSWORD"
 
 broker:
   # TqSdk broker_id is the futures-company name, for example "H海通期货".
@@ -15,31 +15,25 @@ broker:
   account_id: "YOUR_BROKER_ACCOUNT"
   password: "YOUR_BROKER_PASSWORD"
 
-# sim always uses TqSim. live sends real orders only when
-# live_trading_confirmed is true and startup input is exactly YES.
+# sim always uses TqSim when this file is loaded without --mode.
+# --mode sim and --mode backtest run the offline feed with no TqAuth.
+# live sends real orders only when live_trading_confirmed is true and
+# startup input is exactly YES.
 mode: sim
 live_trading_confirmed: false
 
-contracts:
-  # GFEX lithium hydroxide, product code LI. Main contract in TqSdk.
-  # A listed month such as GFEX.li2706 is also valid. See docs/backend.md.
-  hydroxide_symbol: "KQ.m@GFEX.li"
-  # GFEX lithium carbonate, product code LC. Main contract in TqSdk.
-  carbonate_symbol: "KQ.m@GFEX.lc"
-
-lots: 2
 # limit crosses the spread (buy at the ask, sell at the bid).
-# market sends no price.
+# market sends no price. One order type covers every pair.
 order_type: limit
 
 market:
-  poll_interval_seconds: 5
+  poll_interval_seconds: 4
 
-# GFEX sessions in Beijing time. Bounds are inclusive.
-# The engine polls, evaluates LCE, and sends orders only inside these windows
-# on the listed weekdays. Outside them it waits and does not close a position.
+# Top-level GFEX day sessions in Beijing time. Bounds are inclusive.
+# A pair with no sessions block uses this schedule.
 # enforce: false is sim and backtest only. Live mode refuses to start when
-# enforcement is off. --ignore-sessions is the same switch on the command line.
+# any pair's resolved enforcement is off. --ignore-sessions is the same
+# switch on the command line, and live mode refuses it.
 sessions:
   enforce: true
   timezone: "Asia/Shanghai"
@@ -52,34 +46,82 @@ sessions:
     - start: "13:30:01"
       end: "14:59:59"
 
-lce:
-  open_low: 0.85
-  close_target: 0.90
-  open_high: 0.95
-  close_tolerance: 0.002
-
-# Exchange fees charged on open and on close.
-# mode fixed: open, close_today, and close_overnight are CNY per lot.
-# mode rate: those three are rates. One mode covers all three.
-# close_today applies when the close is on the same Beijing date as the open.
-fees:
-  hydroxide:
-    mode: rate
-    lot_size: 1
-    open: 0.0004
-    close_today: 0.0
-    close_overnight: 0.0004
-  # placeholder, confirm GFEX LC fees
-  carbonate:
-    mode: rate
-    lot_size: 1
-    open: 0.0004
-    close_today: 0.0
-    close_overnight: 0.0004
-
 storage:
   db_path: "eagle.sqlite3"
 
 # Read by the dashboard. The engine ignores this section.
 dashboard:
-  poll_interval_seconds: 5
+  poll_interval_seconds: 60
+
+# Each pair runs its own strategy and position. ratio = leading last / trailing last.
+# ratio > open_high sells the leading leg and buys the trailing leg.
+# ratio < open_low buys the leading leg and sells the trailing leg.
+# KQ.m@... symbols are valid leg symbols. tick_size is stored and not used in pricing.
+contract_pairs:
+  - name: "lithium hydroxide / lithium carbonate"
+    leading_leg:
+      symbol: "GFEX.li2706"
+      lots: 2
+      fees:
+        mode: rate
+        lot_size: 1
+        tick_size: 20
+        open: 0.0001
+        close_today: 0.0001
+        close_overnight: 0.0001
+    trailing_leg:
+      symbol: "GFEX.lc2705"
+      lots: 2
+      fees:
+        mode: rate
+        lot_size: 1
+        tick_size: 20
+        open: 0.00008
+        close_today: 0.00008
+        close_overnight: 0.00008
+    price_ratio:
+      open_low: 0.8852
+      open_high: 0.9158
+      close_target: 0.9002
+      close_tolerance: 0.0002
+  - name: "gold2704 / gold2702"
+    leading_leg:
+      symbol: "SHFE.au2704"
+      lots: 1
+      fees:
+        mode: fixed
+        lot_size: 1000
+        tick_size: 0.02
+        open: 20
+        close_today: 20
+        close_overnight: 20
+    trailing_leg:
+      symbol: "SHFE.au2702"
+      lots: 2
+      fees:
+        mode: fixed
+        lot_size: 1000
+        tick_size: 0.02
+        open: 20
+        close_today: 20
+        close_overnight: 20
+    price_ratio:
+      open_low: 0.995
+      open_high: 1.0075
+      close_target: 1.0025
+      close_tolerance: 0.0002
+    # SHFE day windows plus the night session. 21:00:00-02:30:00 belongs to
+    # the weekday it starts on, so Friday night runs until Saturday 02:30:00.
+    sessions:
+      enforce: true
+      timezone: "Asia/Shanghai"
+      weekdays: [mon, tue, wed, thu, fri]
+      sessions:
+        - start: "09:00:01"
+          end: "10:14:59"
+        - start: "10:30:01"
+          end: "11:29:59"
+        - start: "13:30:01"
+          end: "14:59:59"
+        - start: "21:00:00"
+          end: "02:30:00"

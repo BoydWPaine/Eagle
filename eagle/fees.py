@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from eagle.config import FeesConfig, InstrumentFees
+from eagle.config import FeesConfig, InstrumentFees, LegFees
 from eagle.sessions import SessionsConfig, _in_zone
 
 OPEN = "open"
@@ -69,6 +69,25 @@ def spread_fees(
         raise ValueError(f"unknown fee kind: {kind}")
     return _instrument_fee(fees.hydroxide, kind, lots, hydroxide_price) + _instrument_fee(
         fees.carbonate, kind, lots, carbonate_price
+    )
+
+
+def pair_fees(
+    leading: LegFees,
+    trailing: LegFees,
+    kind: str,
+    leading_lots: int,
+    trailing_lots: int,
+    leading_price: float,
+    trailing_price: float,
+) -> float:
+    """Sum of both legs at this event's prices, each at its own lots."""
+    if kind not in FEE_KINDS:
+        raise ValueError(f"unknown fee kind: {kind}")
+    return leg_fee(
+        leading.mode, leading_lots, leading_price, leading.lot_size, getattr(leading, kind)
+    ) + leg_fee(
+        trailing.mode, trailing_lots, trailing_price, trailing.lot_size, getattr(trailing, kind)
     )
 
 
