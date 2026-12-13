@@ -1,5 +1,10 @@
 """Write a small Eagle SQLite database so the dashboard can run without the engine.
 
+The file has two pairs, in the demo config's order. Each pair has ticks on
+both sides of a session break, plus opens and closes. One close in each pair
+is overnight (different Beijing dates). Fees and pnl come from the pair
+helpers on ``eagle.fees`` and ``eagle.strategy``.
+
 Usage::
 
     python -m eagle.dashboard.seed --force
@@ -8,62 +13,83 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import math
 import sqlite3
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from eagle.config import example_fees
-from eagle.dashboard.data import DEFAULT_CLOSE_TARGET
-from eagle.fees import close_fee_kind, net_pnl, spread_fees
-from eagle.strategy import trade_pnl
+from eagle.config import ContractPair, load_contract_pairs
+from eagle.fees import close_fee_kind, net_pnl, pair_fees
+from eagle.strategy import SHORT_LEADING, leg_instructions, pair_pnl, price_ratio
 
-HYDROXIDE_SYMBOL = "GFEX.lh2605"
-CARBONATE_SYMBOL = "GFEX.lc2605"
+LITHIUM_PAIR = "lithium hydroxide / lithium carbonate"
+GOLD_PAIR = "gold2704 / gold2702"
 
-# Index into the generated tick series, then event, side, lots.
-# Shorts are the peaks (LCE above open_high), the long is the trough
-# (LCE below open_low), and closes are the ticks on close_target.
-# Index 33 is Monday and index 44 is Tuesday, so that close is overnight.
-TRADE_PLAN = (
-    (11, "open", "short_hydroxide", 2),
-    (22, "close", "short_hydroxide", 2),
-    (33, "open", "long_hydroxide", 2),
-    (44, "close", "long_hydroxide", 2),
-    (55, "open", "short_hydroxide", 2),
-    (66, "close", "short_hydroxide", 2),
+# Index into that pair's tick series, then event and side.
+# Lithium index 33 is Monday and index 44 is Tuesday, so that close is overnight.
+_LITHIUM_PLAN = (
+    (11, "open", "short_leading"),
+    (22, "close", "short_leading"),
+    (33, "open", "long_leading"),
+    (44, "close", "long_leading"),
+    (55, "open", "short_leading"),
+    (66, "close", "short_leading"),
+)
+# Gold: same-day close, overnight close across the night session, then an
+# unmatched short so the pair stays open with unequal leg lots.
+_GOLD_PLAN = (
+    (1, "open", "short_leading"),
+    (3, "close", "short_leading"),
+    (6, "open", "long_leading"),
+    (8, "close", "long_leading"),
+    (11, "open", "short_leading"),
 )
 
-_N_TICKS = 72
+_LITHIUM_KEYS = (
+    (0, 0.9002),
+    (11, 0.9300),
+    (22, 0.9002),
+    (33, 0.8700),
+    (44, 0.9002),
+    (55, 0.9300),
+    (66, 0.9002),
+    (71, 0.9100),
+)
+_LITHIUM_TRAILING = 80000.0
+_GOLD_TRAILING = 500.0
+
+_N_LITHIUM = 72
 
 DEFAULT_DB = Path(__file__).resolve().parent / "fixtures" / "seed.db"
+FIXTURE_CONFIG = Path(__file__).resolve().parent / "fixtures" / "example.config.yaml"
 
 SCHEMA = """
 CREATE TABLE ticks (
     ts TEXT NOT NULL,
-    hydroxide_symbol TEXT NOT NULL,
-    carbonate_symbol TEXT NOT NULL,
-    hydroxide_price REAL NOT NULL,
-    carbonate_price REAL NOT NULL,
-    lce REAL NOT NULL
+    pair TEXT NOT NULL,
+    leading_symbol TEXT NOT NULL,
+    trailing_symbol TEXT NOT NULL,
+    leading_price REAL NOT NULL,
+    trailing_price REAL NOT NULL,
+    ratio REAL NOT NULL
 );
 
 CREATE TABLE orders (
     id INTEGER PRIMARY KEY,
     ts TEXT NOT NULL,
-    leg TEXT NOT NULL,
+    pair TEXT NOT NULL,
+    leg TEXT NOT NULL CHECK (leg IN ('leading', 'trailing')),
     symbol TEXT NOT NULL,
     direction TEXT NOT NULL,
     offset TEXT NOT NULL,
     volume INTEGER NOT NULL,
-    price REAL NOT NULL,
+    price REAL,
     status TEXT NOT NULL
 );
 
 CREATE TABLE fills (
     id INTEGER PRIMARY KEY,
-    order_id INTEGER NOT NULL,
+    order_id INTEGER NOT NULL REFERENCES orders(id),
     ts TEXT NOT NULL,
     symbol TEXT NOT NULL,
     price REAL NOT NULL,
@@ -73,16 +99,29 @@ CREATE TABLE fills (
 CREATE TABLE trades (
     id INTEGER PRIMARY KEY,
     ts TEXT NOT NULL,
+    pair TEXT NOT NULL,
     event TEXT NOT NULL CHECK (event IN ('open', 'close')),
-    side TEXT NOT NULL CHECK (side IN ('long_hydroxide', 'short_hydroxide')),
-    lots INTEGER NOT NULL,
-    hydroxide_price REAL NOT NULL,
-    carbonate_price REAL NOT NULL,
-    lce REAL NOT NULL,
+    side TEXT NOT NULL CHECK (side IN ('long_leading', 'short_leading')),
+    leading_lots INTEGER NOT NULL,
+    trailing_lots INTEGER NOT NULL,
+    leading_price REAL NOT NULL,
+    trailing_price REAL NOT NULL,
+    ratio REAL NOT NULL,
     pnl REAL,
     fees REAL NOT NULL DEFAULT 0
 );
+
+CREATE INDEX IF NOT EXISTS idx_ticks_pair_ts ON ticks (pair, ts);
+CREATE INDEX IF NOT EXISTS idx_trades_pair_id ON trades (pair, id);
+CREATE INDEX IF NOT EXISTS idx_orders_pair_id ON orders (pair, id);
 """
+
+_BEIJING = ZoneInfo("Asia/Shanghai")
+_SESSION_WINDOWS = (
+    (time(9, 0, 1), time(10, 14, 59), 4),
+    (time(10, 30, 1), time(11, 29, 59), 13),
+    (time(13, 30, 1), time(14, 59, 59), 19),
+)
 
 
 def create_schema(conn: sqlite3.Connection) -> None:
@@ -90,15 +129,20 @@ def create_schema(conn: sqlite3.Connection) -> None:
 
 
 def seed_database(db_path: str | Path) -> Path:
-    """Replace ``db_path`` with a deterministic demo database."""
+    """Replace ``db_path`` with a deterministic two-pair demo database."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         path.unlink()
 
-    ticks = [_tick(i) for i in range(_N_TICKS)]
-    trades = _trades(ticks)
-    orders, fills = _orders_and_fills(trades)
+    pairs = _demo_pairs()
+    ticks: list[dict[str, object]] = []
+    trades: list[dict[str, object]] = []
+    for pair in pairs:
+        series = _ticks_for(pair)
+        ticks.extend(series)
+        trades.extend(_trades_for(pair, series, _next_id(trades)))
+    orders, fills = _orders_and_fills(pairs, trades)
 
     conn = sqlite3.connect(path)
     try:
@@ -106,18 +150,19 @@ def seed_database(db_path: str | Path) -> Path:
         conn.executemany(
             """
             INSERT INTO ticks (
-                ts, hydroxide_symbol, carbonate_symbol,
-                hydroxide_price, carbonate_price, lce
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                ts, pair, leading_symbol, trailing_symbol,
+                leading_price, trailing_price, ratio
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
                     row["ts"],
-                    row["hydroxide_symbol"],
-                    row["carbonate_symbol"],
-                    row["hydroxide_price"],
-                    row["carbonate_price"],
-                    row["lce"],
+                    row["pair"],
+                    row["leading_symbol"],
+                    row["trailing_symbol"],
+                    row["leading_price"],
+                    row["trailing_price"],
+                    row["ratio"],
                 )
                 for row in ticks
             ],
@@ -125,20 +170,22 @@ def seed_database(db_path: str | Path) -> Path:
         conn.executemany(
             """
             INSERT INTO trades (
-                id, ts, event, side, lots,
-                hydroxide_price, carbonate_price, lce, pnl, fees
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                id, ts, pair, event, side, leading_lots, trailing_lots,
+                leading_price, trailing_price, ratio, pnl, fees
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
                     row["id"],
                     row["ts"],
+                    row["pair"],
                     row["event"],
                     row["side"],
-                    row["lots"],
-                    row["hydroxide_price"],
-                    row["carbonate_price"],
-                    row["lce"],
+                    row["leading_lots"],
+                    row["trailing_lots"],
+                    row["leading_price"],
+                    row["trailing_price"],
+                    row["ratio"],
                     row["pnl"],
                     row["fees"],
                 )
@@ -148,8 +195,8 @@ def seed_database(db_path: str | Path) -> Path:
         conn.executemany(
             """
             INSERT INTO orders (
-                id, ts, leg, symbol, direction, offset, volume, price, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                id, ts, pair, leg, symbol, direction, offset, volume, price, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             orders,
         )
@@ -166,22 +213,222 @@ def seed_database(db_path: str | Path) -> Path:
     return path
 
 
-# GFEX day session, Beijing time, bounds inclusive. Counts sum to half of
-# ``_N_TICKS`` so Monday 2026-03-02 and Tuesday 2026-03-03 each contribute
-# one session day. The 10:15 break, lunch, and overnight close are omitted.
-_SESSION_WINDOWS = (
-    (time(9, 0, 1), time(10, 14, 59), 4),
-    (time(10, 30, 1), time(11, 29, 59), 13),
-    (time(13, 30, 1), time(14, 59, 59), 19),
-)
-_BEIJING = ZoneInfo("Asia/Shanghai")
+def _demo_pairs() -> tuple[ContractPair, ...]:
+    pairs = load_contract_pairs(FIXTURE_CONFIG)
+    names = tuple(pair.name for pair in pairs)
+    if names != (LITHIUM_PAIR, GOLD_PAIR):
+        raise RuntimeError(f"demo config pairs are {names}")
+    return pairs
 
 
-def _session_instants() -> tuple[datetime, ...]:
-    """Tick clocks inside Beijing sessions, skipping the closed stretches."""
+def _next_id(trades: list[dict[str, object]]) -> int:
+    if not trades:
+        return 1
+    return int(trades[-1]["id"]) + 1
+
+
+def _ticks_for(pair: ContractPair) -> list[dict[str, object]]:
+    if pair.name == LITHIUM_PAIR:
+        instants = _lithium_instants()
+        ratios = _interpolate(len(instants), _LITHIUM_KEYS)
+        trailing = _LITHIUM_TRAILING
+    elif pair.name == GOLD_PAIR:
+        instants = _gold_instants()
+        ratios = _GOLD_RATIOS
+        trailing = _GOLD_TRAILING
+    else:
+        raise RuntimeError(f"no demo series for {pair.name}")
+    if len(instants) != len(ratios):
+        raise RuntimeError(f"{pair.name} tick and ratio lengths differ")
+    rows = [_tick(pair, instants[index], ratios[index], trailing) for index in range(len(instants))]
+    stamps = [str(row["ts"]) for row in rows]
+    if stamps != sorted(stamps) or len(set(stamps)) != len(stamps):
+        raise RuntimeError(f"{pair.name} ticks are not strictly increasing")
+    return rows
+
+
+def _tick(
+    pair: ContractPair,
+    moment: datetime,
+    ratio: float,
+    trailing: float,
+) -> dict[str, object]:
+    leading_px, trailing_px, stored = _prices(trailing, ratio)
+    return {
+        "ts": moment.astimezone(UTC).isoformat(timespec="seconds"),
+        "pair": pair.name,
+        "leading_symbol": pair.leading_leg.symbol,
+        "trailing_symbol": pair.trailing_leg.symbol,
+        "leading_price": leading_px,
+        "trailing_price": trailing_px,
+        "ratio": stored,
+    }
+
+
+def _prices(trailing: float, ratio: float) -> tuple[float, float, float]:
+    trailing_px = round(float(trailing), 2)
+    leading_px = round(float(ratio) * trailing_px, 2)
+    stored = float(price_ratio(leading_px, trailing_px))
+    return leading_px, trailing_px, stored
+
+
+def _trades_for(
+    pair: ContractPair,
+    ticks: list[dict[str, object]],
+    first_id: int,
+) -> list[dict[str, object]]:
+    plan = _LITHIUM_PLAN if pair.name == LITHIUM_PAIR else _GOLD_PLAN
+    rows: list[dict[str, object]] = []
+    opened: dict[str, object] | None = None
+    overnight = 0
+    same_day = 0
+    for offset, (index, event, side) in enumerate(plan):
+        tick = ticks[index]
+        leading = float(tick["leading_price"])
+        trailing = float(tick["trailing_price"])
+        stored = float(tick["ratio"])
+        _require_band(pair, event, side, stored)
+        lots_leading = pair.leading_leg.lots
+        lots_trailing = pair.trailing_leg.lots
+        if event == "open":
+            fees = _event_fees(pair, "open", leading, trailing)
+            pnl = None
+            opened = {
+                "ts": tick["ts"],
+                "side": side,
+                "leading_price": leading,
+                "trailing_price": trailing,
+                "fees": fees,
+            }
+        else:
+            if opened is None:
+                raise RuntimeError(f"{pair.name} close has no open")
+            if opened["side"] != side:
+                raise RuntimeError(f"{pair.name} close side does not match the open")
+            kind = close_fee_kind(
+                datetime.fromisoformat(str(opened["ts"])),
+                datetime.fromisoformat(str(tick["ts"])),
+            )
+            fees = _event_fees(pair, kind, leading, trailing)
+            gross = pair_pnl(
+                str(opened["side"]),
+                lots_leading,
+                lots_trailing,
+                pair.leading_leg.fees.lot_size,
+                pair.trailing_leg.fees.lot_size,
+                float(opened["leading_price"]),
+                float(opened["trailing_price"]),
+                leading,
+                trailing,
+            )
+            pnl = net_pnl(gross, float(opened["fees"]), fees)
+            if kind == "close_overnight":
+                overnight += 1
+            else:
+                same_day += 1
+            opened = None
+        if str(tick["ts"]) != str(ticks[index]["ts"]):
+            raise RuntimeError("trade is not on its tick")
+        rows.append(
+            {
+                "id": first_id + offset,
+                "ts": tick["ts"],
+                "pair": pair.name,
+                "event": event,
+                "side": side,
+                "leading_lots": lots_leading,
+                "trailing_lots": lots_trailing,
+                "leading_price": leading,
+                "trailing_price": trailing,
+                "ratio": stored,
+                "pnl": pnl,
+                "fees": fees,
+            }
+        )
+    if overnight < 1 or same_day < 1:
+        raise RuntimeError(f"{pair.name} needs a same-day close and an overnight close")
+    if pair.name == LITHIUM_PAIR and opened is not None:
+        raise RuntimeError("lithium demo should end flat")
+    if pair.name == GOLD_PAIR and (opened is None or opened["side"] != SHORT_LEADING):
+        raise RuntimeError("gold demo should end short_leading")
+    return rows
+
+
+def _require_band(pair: ContractPair, event: str, side: str, ratio: float) -> None:
+    band = pair.price_ratio
+    if event == "close":
+        if abs(ratio - band.close_target) > band.close_tolerance:
+            raise RuntimeError(f"{pair.name} close ratio {ratio} is outside tolerance")
+        return
+    if side == "long_leading" and not ratio < band.open_low:
+        raise RuntimeError(f"{pair.name} long open ratio {ratio} is not below open_low")
+    if side == "short_leading" and not ratio > band.open_high:
+        raise RuntimeError(f"{pair.name} short open ratio {ratio} is not above open_high")
+
+
+def _event_fees(pair: ContractPair, kind: str, leading: float, trailing: float) -> float:
+    return pair_fees(
+        pair.leading_leg.fees,
+        pair.trailing_leg.fees,
+        kind,
+        pair.leading_leg.lots,
+        pair.trailing_leg.lots,
+        leading,
+        trailing,
+    )
+
+
+def _orders_and_fills(
+    pairs: tuple[ContractPair, ...],
+    trades: list[dict[str, object]],
+) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]]]:
+    by_name = {pair.name: pair for pair in pairs}
+    orders: list[tuple[object, ...]] = []
+    fills: list[tuple[object, ...]] = []
+    next_id = 1
+    for trade in trades:
+        pair = by_name[str(trade["pair"])]
+        legs = leg_instructions(
+            str(trade["event"]),
+            str(trade["side"]),
+            int(trade["leading_lots"]),
+            int(trade["trailing_lots"]),
+        )
+        for leg in legs:
+            if leg.leg == "leading":
+                symbol = pair.leading_leg.symbol
+                price = trade["leading_price"]
+            else:
+                symbol = pair.trailing_leg.symbol
+                price = trade["trailing_price"]
+            orders.append(
+                (
+                    next_id,
+                    trade["ts"],
+                    pair.name,
+                    leg.leg,
+                    symbol,
+                    leg.direction,
+                    leg.offset,
+                    leg.volume,
+                    price,
+                    "filled",
+                )
+            )
+            fills.append((next_id, next_id, trade["ts"], symbol, price, leg.volume))
+            next_id += 1
+    return orders, fills
+
+
+def _lithium_instants() -> tuple[datetime, ...]:
+    """Beijing day-session clocks for Monday 2026-03-02 and Tuesday 2026-03-03.
+
+    The 10:15 break, lunch, and the overnight close are omitted, so neighboring
+    stored points sit on opposite sides of those gaps.
+    """
     per_day = sum(count for _, _, count in _SESSION_WINDOWS)
-    if per_day * 2 != _N_TICKS:
-        raise RuntimeError("session point counts must fill the seed")
+    if per_day * 2 != _N_LITHIUM:
+        raise RuntimeError("session point counts must fill the lithium seed")
     start = datetime(2026, 3, 2, tzinfo=_BEIJING)
     instants: list[datetime] = []
     for day_index in range(2):
@@ -196,133 +443,59 @@ def _session_instants() -> tuple[datetime, ...]:
     return tuple(instants)
 
 
-_INSTANTS = _session_instants()
+def _gold_instants() -> tuple[datetime, ...]:
+    """Monday day session, Monday night through Tuesday 02:30, then Tuesday day.
 
-
-def _timestamp(index: int) -> str:
-    # Engine rows are timezone-aware UTC via ``datetime.isoformat()``.
-    return _INSTANTS[index].astimezone(UTC).isoformat(timespec="seconds")
-
-
-def _tick(index: int) -> dict[str, object]:
-    # Shape the two prices so their ratio swings about 0.83 to 0.97.
-    # Stored LCE is that ratio, not a separate series.
-    carbonate = round(77000 + 400 * math.sin(index / 9) + 3 * index, 2)
-    target = DEFAULT_CLOSE_TARGET + 0.07 * math.sin(index / 7)
-    hydroxide = round(target * carbonate, 2)
-    lce = hydroxide / carbonate
-    return {
-        "ts": _timestamp(index),
-        "hydroxide_symbol": HYDROXIDE_SYMBOL,
-        "carbonate_symbol": CARBONATE_SYMBOL,
-        "hydroxide_price": hydroxide,
-        "carbonate_price": carbonate,
-        "lce": lce,
-    }
-
-
-def _trades(ticks: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Build trade rows with example-schedule fees and net close pnl.
-
-    Fees use ``example_fees`` and ``spread_fees``, the same functions the
-    engine uses. A close on another Beijing date pays ``close_overnight``.
-    Close ``pnl`` is ``net_pnl(gross, open fees, close fees)``.
+    Gaps cover the 10:15 break, lunch, the day-to-night break, and the stretch
+    from the night close to the next morning.
     """
-    schedule = example_fees()
-    rows: list[dict[str, object]] = []
-    opened: dict[str, object] | None = None
-    for trade_id, (index, event, side, lots) in enumerate(TRADE_PLAN, start=1):
-        tick = ticks[index]
-        hydroxide = float(tick["hydroxide_price"])
-        carbonate = float(tick["carbonate_price"])
-        if event == "open":
-            fees = spread_fees(schedule, "open", lots, hydroxide, carbonate)
-            pnl = None
-            opened = {
-                "ts": tick["ts"],
-                "side": side,
-                "lots": lots,
-                "hydroxide_price": hydroxide,
-                "carbonate_price": carbonate,
-                "fees": fees,
-            }
-        else:
-            if opened is None:
-                raise RuntimeError("seed close has no open")
-            kind = close_fee_kind(
-                datetime.fromisoformat(str(opened["ts"])),
-                datetime.fromisoformat(str(tick["ts"])),
-            )
-            fees = spread_fees(schedule, kind, int(opened["lots"]), hydroxide, carbonate)
-            gross = trade_pnl(
-                str(opened["side"]),
-                int(opened["lots"]),
-                float(opened["hydroxide_price"]),
-                float(opened["carbonate_price"]),
-                hydroxide,
-                carbonate,
-            )
-            pnl = net_pnl(gross, float(opened["fees"]), fees)
-            opened = None
-        rows.append(
-            {
-                "id": trade_id,
-                "ts": tick["ts"],
-                "event": event,
-                "side": side,
-                "lots": lots,
-                "hydroxide_price": tick["hydroxide_price"],
-                "carbonate_price": tick["carbonate_price"],
-                "lce": tick["lce"],
-                "pnl": pnl,
-                "fees": fees,
-            }
-        )
-    if opened is not None:
-        raise RuntimeError("seed open was not closed")
-    return rows
+    clocks = (
+        (2026, 3, 2, 9, 0, 1),
+        (2026, 3, 2, 10, 14, 59),
+        (2026, 3, 2, 10, 30, 1),
+        (2026, 3, 2, 11, 29, 59),
+        (2026, 3, 2, 13, 30, 1),
+        (2026, 3, 2, 14, 59, 59),
+        (2026, 3, 2, 21, 0, 0),
+        (2026, 3, 2, 22, 30, 0),
+        (2026, 3, 3, 2, 30, 0),
+        (2026, 3, 3, 9, 0, 1),
+        (2026, 3, 3, 10, 14, 59),
+        (2026, 3, 3, 10, 30, 1),
+        (2026, 3, 3, 14, 59, 59),
+    )
+    return tuple(datetime(*parts, tzinfo=_BEIJING) for parts in clocks)
 
 
-def _orders_and_fills(
-    trades: list[dict[str, object]],
-) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]]]:
-    orders: list[tuple[object, ...]] = []
-    fills: list[tuple[object, ...]] = []
-    next_id = 1
-    for trade in trades:
-        buy_hydroxide = (trade["side"] == "long_hydroxide") == (trade["event"] == "open")
-        offset = "OPEN" if trade["event"] == "open" else "CLOSE"
-        legs = (
-            (
-                "hydroxide",
-                HYDROXIDE_SYMBOL,
-                trade["hydroxide_price"],
-                "BUY" if buy_hydroxide else "SELL",
-            ),
-            (
-                "carbonate",
-                CARBONATE_SYMBOL,
-                trade["carbonate_price"],
-                "SELL" if buy_hydroxide else "BUY",
-            ),
-        )
-        for leg, symbol, price, direction in legs:
-            orders.append(
-                (
-                    next_id,
-                    trade["ts"],
-                    leg,
-                    symbol,
-                    direction,
-                    offset,
-                    trade["lots"],
-                    price,
-                    "FINISHED",
-                )
-            )
-            fills.append((next_id, next_id, trade["ts"], symbol, price, trade["lots"]))
-            next_id += 1
-    return orders, fills
+_GOLD_RATIOS = (
+    1.0000,
+    1.0200,
+    1.0100,
+    1.0025,
+    1.0000,
+    0.9980,
+    0.9800,
+    0.9900,
+    1.0025,
+    1.0000,
+    1.0040,
+    1.0150,
+    1.0080,
+)
+
+
+def _interpolate(count: int, keyframes: tuple[tuple[int, float], ...]) -> list[float]:
+    if keyframes[0][0] != 0 or keyframes[-1][0] != count - 1:
+        raise RuntimeError("ratio keyframes must cover the series")
+    ratios = [0.0] * count
+    pairs = zip(keyframes, keyframes[1:], strict=False)
+    for (start, left), (end, right) in pairs:
+        span = end - start
+        if span <= 0:
+            raise RuntimeError("ratio keyframes must advance")
+        for step in range(span + 1):
+            ratios[start + step] = left + (right - left) * step / span
+    return ratios
 
 
 def main(argv: list[str] | None = None) -> None:

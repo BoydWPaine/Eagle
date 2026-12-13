@@ -1,27 +1,23 @@
-"""Chart markers, LCE threshold lines, index axis, and Beijing hover text."""
+"""Chart markers, price-ratio threshold lines, index axis, and Beijing hover text."""
 
 from __future__ import annotations
 
 import os
 import time
 from datetime import datetime, timedelta
-from pathlib import Path
 
 import pandas as pd
 import pytest
 
-from eagle.dashboard.app import create_app
-from eagle.dashboard.data import DashboardConfig
-from eagle.dashboard.figures import carbonate_figure, format_beijing, hydroxide_figure, lce_figure
+from eagle.dashboard.figures import format_threshold, ratio_figure
+from eagle.dashboard.time import format_beijing
 
 
 def _frames() -> tuple[pd.DataFrame, pd.DataFrame]:
     ticks = pd.DataFrame(
         {
             "ts": ["2026-03-02T09:00:00", "2026-03-02T10:00:00", "2026-03-02T11:00:00"],
-            "hydroxide_price": [73000.0, 73100.0, 73200.0],
-            "carbonate_price": [76000.0, 76100.0, 75900.0],
-            "lce": [0.84, 0.90, 0.96],
+            "ratio": [0.84, 0.90, 0.96],
         }
     )
     trades = pd.DataFrame(
@@ -34,14 +30,12 @@ def _frames() -> tuple[pd.DataFrame, pd.DataFrame]:
             ],
             "event": ["open", "close", "open", "close"],
             "side": [
-                "long_hydroxide",
-                "long_hydroxide",
-                "short_hydroxide",
-                "short_hydroxide",
+                "long_leading",
+                "long_leading",
+                "short_leading",
+                "short_leading",
             ],
-            "hydroxide_price": [73000.0, 73100.0, 73200.0, 73200.0],
-            "carbonate_price": [76000.0, 76100.0, 75900.0, 75900.0],
-            "lce": [0.84, 0.90, 0.96, 0.96],
+            "ratio": [0.84, 0.90, 0.96, 0.96],
         }
     )
     return ticks, trades
@@ -51,40 +45,35 @@ def _markers(fig) -> dict[str, object]:
     return {trace.name: trace for trace in fig.data if trace.mode == "markers"}
 
 
-def test_trade_markers_on_each_chart() -> None:
+def test_trade_markers_on_ratio_chart() -> None:
     ticks, trades = _frames()
-    expected = {
-        "hydroxide_price": hydroxide_figure(ticks, trades),
-        "carbonate_price": carbonate_figure(ticks, trades),
-        "lce": lce_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95),
-    }
-    for column, fig in expected.items():
-        markers = _markers(fig)
-        assert set(markers) == {"open long_hydroxide", "open short_hydroxide", "close"}
-        assert markers["open long_hydroxide"].marker.symbol == "triangle-up"
-        assert markers["open long_hydroxide"].marker.color == "green"
-        assert markers["open short_hydroxide"].marker.symbol == "triangle-down"
-        assert markers["open short_hydroxide"].marker.color == "red"
-        assert markers["close"].marker.symbol == "x"
-        assert markers["close"].marker.color == "black"
-        assert list(markers["open long_hydroxide"].y) == [trades.iloc[0][column]]
-        assert list(markers["open short_hydroxide"].y) == [trades.iloc[2][column]]
-        assert list(markers["close"].y) == [
-            trades.iloc[1][column],
-            trades.iloc[3][column],
-        ]
+    fig = ratio_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95)
+    markers = _markers(fig)
+    assert set(markers) == {"open long_leading", "open short_leading", "close"}
+    assert markers["open long_leading"].marker.symbol == "triangle-up"
+    assert markers["open long_leading"].marker.color == "green"
+    assert markers["open short_leading"].marker.symbol == "triangle-down"
+    assert markers["open short_leading"].marker.color == "red"
+    assert markers["close"].marker.symbol == "x"
+    assert markers["close"].marker.color == "black"
+    assert list(markers["open long_leading"].y) == [trades.iloc[0]["ratio"]]
+    assert list(markers["open short_leading"].y) == [trades.iloc[2]["ratio"]]
+    assert list(markers["close"].y) == [trades.iloc[1]["ratio"], trades.iloc[3]["ratio"]]
 
 
-def test_lce_threshold_labels_use_four_decimals() -> None:
+def test_threshold_labels_use_four_decimals() -> None:
     ticks, trades = _frames()
-    # 0.9 and 0.95 must keep trailing zeros. 0.85 is the default open_low.
-    fig = lce_figure(ticks, trades, open_low=0.85, close_target=0.9, open_high=0.95)
+    # 0.9 and 0.95 must keep trailing zeros. 0.85 is a round open_low.
+    fig = ratio_figure(ticks, trades, open_low=0.85, close_target=0.9, open_high=0.95)
 
     expected = {
         "open_low": (0.85, "open_low 0.8500"),
         "close_target": (0.9, "close_target 0.9000"),
         "open_high": (0.95, "open_high 0.9500"),
     }
+    assert format_threshold(0.85) == "0.8500"
+    assert format_threshold(0.9) == "0.9000"
+    assert format_threshold(0.95) == "0.9500"
     labels = {label for _, label in expected.values()}
     annotations = list(fig.layout.annotations)
     assert len(annotations) == 3
@@ -107,39 +96,6 @@ def test_lce_threshold_labels_use_four_decimals() -> None:
             assert hover in labels
 
 
-def test_lce_threshold_caption_uses_four_decimals(tmp_path: Path) -> None:
-    config = DashboardConfig(
-        db_path=tmp_path / "missing.db",
-        open_low=0.85,
-        close_target=0.9,
-        open_high=0.95,
-        poll_interval_ms=2000,
-    )
-    app = create_app(config)
-    captions = [text for text in _component_strings(app.layout) if text.startswith("Thresholds ")]
-    assert captions == [
-        "Thresholds open_low 0.8500 · close_target 0.9000 · "
-        "open_high 0.9500 · refresh 2000 ms · read-only"
-    ]
-
-
-def test_lce_threshold_lines_only_on_lce_chart() -> None:
-    ticks, trades = _frames()
-    hydroxide = hydroxide_figure(ticks, trades)
-    carbonate = carbonate_figure(ticks, trades)
-    lce = lce_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95)
-
-    assert list(hydroxide.layout.shapes or []) == []
-    assert list(carbonate.layout.shapes or []) == []
-
-    ys = sorted(float(shape.y0) for shape in lce.layout.shapes)
-    assert ys == [0.85, 0.90, 0.95]
-    text = " ".join(annotation.text or "" for annotation in lce.layout.annotations)
-    assert "open_low" in text
-    assert "close_target" in text
-    assert "open_high" in text
-
-
 def test_beijing_hover_label_ignores_local_timezone(monkeypatch: pytest.MonkeyPatch) -> None:
     previous = os.environ.get("TZ")
     monkeypatch.setenv("TZ", "America/Moncton")
@@ -155,21 +111,13 @@ def test_beijing_hover_label_ignores_local_timezone(monkeypatch: pytest.MonkeyPa
         local = datetime.fromisoformat("2026-12-10T18:30:00+00:00").astimezone()
         assert local.utcoffset() != timedelta(hours=8)
 
-        ticks = pd.DataFrame(
-            {
-                "ts": ["2026-12-10T18:30:00Z"],
-                "hydroxide_price": [73000.0],
-                "carbonate_price": [76000.0],
-                "lce": [0.96],
-            }
-        )
-        trades = pd.DataFrame(
-            columns=["ts", "event", "side", "hydroxide_price", "carbonate_price", "lce"]
-        )
-        fig = hydroxide_figure(ticks, trades)
+        ticks = pd.DataFrame({"ts": ["2026-12-10T18:30:00Z"], "ratio": [0.96]})
+        trades = pd.DataFrame(columns=["ts", "event", "side", "ratio"])
+        fig = ratio_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95)
         line = _line(fig)
         assert list(line.customdata) == [crossed]
         assert list(line.x) == [0]
+        assert line.name == "price ratio"
         assert "%{customdata}" in line.hovertemplate
         assert "%{y}" in line.hovertemplate
         assert "%{x}" not in line.hovertemplate
@@ -198,58 +146,38 @@ def test_points_across_session_breaks_share_consecutive_positions() -> None:
     assert (moments[5] - moments[4]).total_seconds() > 2 * 24 * 3600
 
     n = len(timestamps)
-    ticks = pd.DataFrame(
-        {
-            "ts": timestamps,
-            "hydroxide_price": [73000.0 + 10 * i for i in range(n)],
-            "carbonate_price": [76000.0 + 10 * i for i in range(n)],
-            "lce": [0.84, 0.86, 0.90, 0.96, 0.93, 0.88],
-        }
-    )
+    ratios = [0.84, 0.86, 0.90, 0.96, 0.93, 0.88]
+    ticks = pd.DataFrame({"ts": timestamps, "ratio": ratios})
     trades = pd.DataFrame(
         {
             "ts": [timestamps[0], timestamps[1], timestamps[3], timestamps[5]],
             "event": ["open", "close", "open", "close"],
-            "side": [
-                "long_hydroxide",
-                "long_hydroxide",
-                "short_hydroxide",
-                "short_hydroxide",
-            ],
-            "hydroxide_price": [73000.0, 73010.0, 73030.0, 73050.0],
-            "carbonate_price": [76000.0, 76010.0, 76030.0, 76050.0],
-            "lce": [0.84, 0.86, 0.96, 0.88],
+            "side": ["long_leading", "long_leading", "short_leading", "short_leading"],
+            "ratio": [0.84, 0.86, 0.96, 0.88],
         }
     )
-    charts = {
-        "hydroxide_price": hydroxide_figure(ticks, trades),
-        "carbonate_price": carbonate_figure(ticks, trades),
-        "lce": lce_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95),
-    }
+    fig = ratio_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95)
     labels = [format_beijing(ts) for ts in timestamps]
-    for column, fig in charts.items():
-        line = _line(fig)
-        assert list(line.x) == list(range(n))
-        assert list(line.customdata) == labels
-        assert line.connectgaps is True
-        _assert_hidden_x_axis(fig)
+    line = _line(fig)
+    assert list(line.x) == list(range(n))
+    assert list(line.customdata) == labels
+    assert line.connectgaps is True
+    _assert_hidden_x_axis(fig)
 
-        markers = _markers(fig)
-        assert list(markers["open long_hydroxide"].x) == [0]
-        assert list(markers["open short_hydroxide"].x) == [3]
-        assert list(markers["close"].x) == [1, 5]
-        assert list(markers["open long_hydroxide"].y) == [ticks.iloc[0][column]]
-        assert list(markers["open short_hydroxide"].y) == [ticks.iloc[3][column]]
-        assert list(markers["close"].y) == [ticks.iloc[1][column], ticks.iloc[5][column]]
-        assert list(markers["close"].customdata) == [labels[1], labels[5]]
+    markers = _markers(fig)
+    assert list(markers["open long_leading"].x) == [0]
+    assert list(markers["open short_leading"].x) == [3]
+    assert list(markers["close"].x) == [1, 5]
+    assert list(markers["open long_leading"].y) == [ticks.iloc[0]["ratio"]]
+    assert list(markers["open short_leading"].y) == [ticks.iloc[3]["ratio"]]
+    assert list(markers["close"].y) == [ticks.iloc[1]["ratio"], ticks.iloc[5]["ratio"]]
+    assert list(markers["close"].customdata) == [labels[1], labels[5]]
 
 
 def test_empty_frames_still_draw_thresholds() -> None:
-    ticks = pd.DataFrame(columns=["ts", "hydroxide_price", "carbonate_price", "lce"])
-    trades = pd.DataFrame(
-        columns=["ts", "event", "side", "hydroxide_price", "carbonate_price", "lce"]
-    )
-    fig = lce_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95)
+    ticks = pd.DataFrame(columns=["ts", "ratio"])
+    trades = pd.DataFrame(columns=["ts", "event", "side", "ratio"])
+    fig = ratio_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95)
     assert _markers(fig) == {}
     assert sorted(float(shape.y0) for shape in fig.layout.shapes) == [0.85, 0.90, 0.95]
     _assert_hidden_x_axis(fig)
@@ -266,20 +194,6 @@ def _hover_strings(node: object) -> list[str]:
     text = getattr(label, "text", None) if label is not None else None
     if text:
         found.append(str(text))
-    return found
-
-
-def _component_strings(node: object) -> list[str]:
-    found: list[str] = []
-    children = getattr(node, "children", None)
-    if isinstance(children, str):
-        found.append(children)
-    elif isinstance(children, (list, tuple)):
-        for child in children:
-            if isinstance(child, str):
-                found.append(child)
-            else:
-                found.extend(_component_strings(child))
     return found
 
 

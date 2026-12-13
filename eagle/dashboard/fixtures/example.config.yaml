@@ -1,12 +1,89 @@
 # Demo config for the dashboard. Relative db paths resolve next to this file.
-# Production uses config.yaml. The keys below are the ones the dashboard reads.
+# The engine reads config.yaml. This file only needs the keys the dashboard reads:
+# storage.db_path, dashboard.poll_interval_seconds, and contract_pairs.
+# A pair with no sessions block uses the top-level sessions schedule.
+
 storage:
   db_path: seed.db
 
-lce:
-  open_low: 0.85
-  close_target: 0.90
-  open_high: 0.95
-
 dashboard:
   poll_interval_seconds: 2
+
+sessions:
+  enforce: true
+  timezone: "Asia/Shanghai"
+  weekdays: [mon, tue, wed, thu, fri]
+  sessions:
+    - start: "09:00:01"
+      end: "10:14:59"
+    - start: "10:30:01"
+      end: "11:29:59"
+    - start: "13:30:01"
+      end: "14:59:59"
+
+contract_pairs:
+  - name: "lithium hydroxide / lithium carbonate"
+    leading_leg:
+      symbol: "GFEX.li2706"
+      lots: 2
+      fees:
+        mode: rate
+        lot_size: 1
+        tick_size: 20
+        open: 0.0001
+        close_today: 0.0001
+        close_overnight: 0.0001
+    trailing_leg:
+      symbol: "GFEX.lc2705"
+      lots: 2
+      fees:
+        mode: rate
+        lot_size: 1
+        tick_size: 20
+        open: 0.00008
+        close_today: 0.00008
+        close_overnight: 0.00008
+    price_ratio:
+      open_low: 0.8852
+      open_high: 0.9158
+      close_target: 0.9002
+      close_tolerance: 0.0002
+  - name: "gold2704 / gold2702"
+    leading_leg:
+      symbol: "SHFE.au2704"
+      lots: 1
+      fees:
+        mode: fixed
+        lot_size: 1000
+        tick_size: 0.02
+        open: 20
+        close_today: 20
+        close_overnight: 20
+    trailing_leg:
+      symbol: "SHFE.au2702"
+      lots: 2
+      fees:
+        mode: fixed
+        lot_size: 1000
+        tick_size: 0.02
+        open: 20
+        close_today: 20
+        close_overnight: 20
+    price_ratio:
+      open_low: 0.995
+      open_high: 1.0075
+      close_target: 1.0025
+      close_tolerance: 0.0002
+    sessions:
+      enforce: true
+      timezone: "Asia/Shanghai"
+      weekdays: [mon, tue, wed, thu, fri]
+      sessions:
+        - start: "09:00:01"
+          end: "10:14:59"
+        - start: "10:30:01"
+          end: "11:29:59"
+        - start: "13:30:01"
+          end: "14:59:59"
+        - start: "21:00:00"
+          end: "02:30:00"

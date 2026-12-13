@@ -1,93 +1,105 @@
-"""Dash layout for the Eagle LCE dashboard.
+"""Dash layout for the Eagle price-ratio dashboard.
 
-Data access stays in ``eagle.dashboard.data``. This module only builds the
-layout and asks that layer for frames.
+One tab per contract pair, in config order. Data access stays in
+``eagle.dashboard.data``. This module only builds the layout and asks that
+layer for frames.
 """
 
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC, datetime
 
 import pandas as pd
-from dash import Dash, Input, Output, State, dash_table, dcc, html
+from dash import MATCH, Dash, Input, Output, State, dash_table, dcc, html
 
+from eagle.config import ContractPair
 from eagle.dashboard.data import (
     TRADE_COLUMNS,
     DashboardConfig,
+    load_position,
     load_ticks,
     load_trades,
+    status_lines,
     trades_to_csv,
     trades_to_records,
 )
-from eagle.dashboard.figures import (
-    carbonate_figure,
-    format_threshold,
-    hydroxide_figure,
-    lce_figure,
-)
+from eagle.dashboard.figures import format_threshold, ratio_figure
 
-_GRAPH = {"height": "300px"}
+_GRAPH = {"height": "320px"}
 _CSS = """<style>
-.price-charts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-@media (max-width: 900px) {
-  .price-charts { grid-template-columns: 1fr; }
-}
+.pair-panel { margin-top: 12px; }
 </style>"""
 _GRAPH_CONFIG = {
     "displaylogo": False,
     "modeBarButtonsToRemove": ["lasso2d", "select2d"],
 }
+_CARD = {
+    "background": "#fff",
+    "border": "1px solid #e1e4e8",
+    "borderRadius": "8px",
+    "padding": "10px 12px",
+}
 
 
-def create_app(config: DashboardConfig) -> Dash:
-    """Build the dashboard. The caller starts the server."""
+def create_app(config: DashboardConfig, *, now: datetime | None = None) -> Dash:
+    """Build the dashboard. The caller starts the server.
+
+    ``now`` fixes the session clock for tests. The running server uses the
+    current UTC time on each refresh.
+    """
     app = Dash(__name__)
-    app.title = "Eagle LCE"
+    app.title = "Eagle"
+
+    def clock() -> datetime:
+        if now is None:
+            return datetime.now(UTC)
+        return now
+
     app.index_string = app.index_string.replace("{%css%}", "{%css%}\n" + _CSS)
-    initial = build_view(config)
+    initial = {pair.name: build_pair_view(config, pair, now=clock()) for pair in config.pairs}
     app.layout = _layout(config, initial)
 
     @app.callback(
-        Output("hydroxide-chart", "figure"),
-        Output("carbonate-chart", "figure"),
-        Output("lce-chart", "figure"),
-        Output("trades-table", "data"),
-        Output("status", "children"),
+        Output({"type": "ratio-chart", "pair": MATCH}, "figure"),
+        Output({"type": "trades-table", "pair": MATCH}, "data"),
+        Output({"type": "status", "pair": MATCH}, "children"),
         Input("refresh-interval", "n_intervals"),
-        Input("date-range", "start_date"),
-        Input("date-range", "end_date"),
-        Input("side-filter", "value"),
-        Input("event-filter", "value"),
+        Input({"type": "date-range", "pair": MATCH}, "start_date"),
+        Input({"type": "date-range", "pair": MATCH}, "end_date"),
+        Input({"type": "side-filter", "pair": MATCH}, "value"),
+        Input({"type": "event-filter", "pair": MATCH}, "value"),
+        State({"type": "ratio-chart", "pair": MATCH}, "id"),
     )
-    def refresh(_n_intervals, start, end, side, event):
-        view = build_view(
+    def refresh(_n_intervals, start, end, side, event, chart_id):
+        pair = _pair_by_name(config, chart_id["pair"])
+        view = build_pair_view(
             config,
+            pair,
             start=_blank(start),
             end=_blank(end),
             side=_choice(side),
             event=_choice(event),
+            now=clock(),
         )
-        return (
-            view["hydroxide"],
-            view["carbonate"],
-            view["lce"],
-            view["records"],
-            view["status"],
-        )
+        return view["figure"], view["records"], view["status"]
 
     @app.callback(
-        Output("download-trades", "data"),
-        Input("export-csv", "n_clicks"),
-        State("date-range", "start_date"),
-        State("date-range", "end_date"),
-        State("side-filter", "value"),
-        State("event-filter", "value"),
+        Output({"type": "download-trades", "pair": MATCH}, "data"),
+        Input({"type": "export-csv", "pair": MATCH}, "n_clicks"),
+        State({"type": "date-range", "pair": MATCH}, "start_date"),
+        State({"type": "date-range", "pair": MATCH}, "end_date"),
+        State({"type": "side-filter", "pair": MATCH}, "value"),
+        State({"type": "event-filter", "pair": MATCH}, "value"),
+        State({"type": "export-csv", "pair": MATCH}, "id"),
         prevent_initial_call=True,
     )
-    def export_csv(_n_clicks, start, end, side, event):
+    def export_csv(_n_clicks, start, end, side, event, button_id):
+        pair_name = button_id["pair"]
         try:
             trades = load_trades(
                 config.db_path,
+                pair_name,
                 start=_blank(start),
                 end=_blank(end),
                 side=_choice(side),
@@ -100,111 +112,74 @@ def create_app(config: DashboardConfig) -> Dash:
     return app
 
 
-def build_view(
+def build_pair_view(
     config: DashboardConfig,
+    pair: ContractPair,
     *,
     start: str | None = None,
     end: str | None = None,
     side: str | None = None,
     event: str | None = None,
+    now: datetime | None = None,
 ) -> dict[str, object]:
-    """Charts use every trade. The table and status use the active filters."""
+    """Chart uses every trade for this pair. The table uses the filters."""
+    moment = now if now is not None else datetime.now(UTC)
+    thresholds = pair.price_ratio
     try:
-        ticks = load_ticks(config.db_path)
-        trades = load_trades(config.db_path)
+        ticks = load_ticks(config.db_path, pair.name)
+        trades = load_trades(config.db_path, pair.name)
         filtered = load_trades(
             config.db_path,
+            pair.name,
             start=start,
             end=end,
             side=side,
             event=event,
         )
-        status = _status(ticks, filtered)
+        position = load_position(config.db_path, pair.name)
+        lines = status_lines(pair, ticks, position, moment)
+        records = trades_to_records(filtered)
     except (OSError, sqlite3.Error, ValueError) as exc:
-        ticks = pd.DataFrame(columns=["ts", "hydroxide_price", "carbonate_price", "lce"])
-        trades = pd.DataFrame(
-            columns=["ts", "event", "side", "hydroxide_price", "carbonate_price", "lce"]
-        )
-        filtered = trades
-        status = f"Database read failed: {exc}"
+        ticks = pd.DataFrame(columns=["ts", "ratio"])
+        trades = pd.DataFrame(columns=["ts", "event", "side", "ratio"])
+        lines = [f"Database read failed: {exc}", *status_lines(pair, ticks, None, moment)]
+        records = []
 
+    figure = ratio_figure(
+        ticks,
+        trades,
+        open_low=thresholds.open_low,
+        close_target=thresholds.close_target,
+        open_high=thresholds.open_high,
+    )
     return {
-        "hydroxide": hydroxide_figure(ticks, trades),
-        "carbonate": carbonate_figure(ticks, trades),
-        "lce": lce_figure(
-            ticks,
-            trades,
-            open_low=config.open_low,
-            close_target=config.close_target,
-            open_high=config.open_high,
-        ),
-        "records": trades_to_records(filtered),
-        "status": status,
+        "figure": figure,
+        "records": records,
+        "status": [html.Div(line) for line in lines],
     }
 
 
-def _layout(config: DashboardConfig, view: dict[str, object]):
+def _layout(config: DashboardConfig, views: dict[str, dict[str, object]]):
+    tabs = [_pair_tab(pair, views[pair.name]) for pair in config.pairs]
+    first = config.pairs[0].name if config.pairs else None
     return html.Div(
         [
             html.H1("Eagle", style={"margin": "0 0 4px", "fontSize": "28px"}),
             html.P(
-                "GFEX lithium hydroxide vs lithium carbonate · LCE",
+                "Price ratio by contract pair",
                 style={"margin": "0 0 4px", "color": "#444"},
             ),
             html.P(
-                "Thresholds "
-                f"open_low {format_threshold(config.open_low)} · "
-                f"close_target {format_threshold(config.close_target)} · "
-                f"open_high {format_threshold(config.open_high)}"
-                f" · refresh {config.poll_interval_ms} ms · read-only",
+                f"refresh {config.poll_interval_ms} ms · read-only",
                 style={"margin": "0 0 12px", "color": "#444"},
             ),
-            html.Div(id="status", children=view["status"], style={"margin": "0 0 12px"}),
             dcc.Interval(id="refresh-interval", interval=config.poll_interval_ms),
-            html.Div(
-                [
-                    _chart_card("Lithium hydroxide", "hydroxide-chart", view["hydroxide"]),
-                    _chart_card("Lithium carbonate", "carbonate-chart", view["carbonate"]),
-                ],
-                className="price-charts",
+            dcc.Tabs(
+                id="pair-tabs",
+                value=first,
+                children=tabs,
+                style={"marginTop": "4px"},
             ),
-            html.Div(
-                [_chart_card("LCE", "lce-chart", view["lce"])],
-                style={"marginTop": "12px"},
-            ),
-            html.Div(
-                [
-                    html.H2("Trades", style={"fontSize": "18px", "margin": "18px 0 8px"}),
-                    _filters(),
-                    dash_table.DataTable(
-                        id="trades-table",
-                        columns=[{"name": name, "id": name} for name in TRADE_COLUMNS],
-                        data=view["records"],
-                        page_size=10,
-                        sort_action="native",
-                        style_table={"overflowX": "auto"},
-                        style_header={
-                            "backgroundColor": "#eef1f4",
-                            "fontWeight": "600",
-                            "textAlign": "left",
-                        },
-                        style_cell={
-                            "padding": "6px 8px",
-                            "fontFamily": "inherit",
-                            "fontSize": "13px",
-                            "textAlign": "left",
-                            "whiteSpace": "nowrap",
-                            "overflow": "visible",
-                            "textOverflow": "clip",
-                            "minWidth": "0px",
-                            "width": "auto",
-                            "maxWidth": "none",
-                        },
-                    ),
-                ],
-                id="trades-panel",
-            ),
-            dcc.Download(id="download-trades"),
         ],
         style={
             "fontFamily": "Inter, Segoe UI, sans-serif",
@@ -216,45 +191,104 @@ def _layout(config: DashboardConfig, view: dict[str, object]):
     )
 
 
-def _chart_card(title: str, graph_id: str, figure: object):
-    return html.Section(
-        [
-            html.H2(title, style={"fontSize": "16px", "margin": "0 0 4px"}),
-            dcc.Graph(
-                id=graph_id,
-                figure=figure,
-                config=_GRAPH_CONFIG,
-                style=_GRAPH,
-            ),
-        ],
-        style={
-            "background": "#fff",
-            "border": "1px solid #e1e4e8",
-            "borderRadius": "8px",
-            "padding": "8px 10px 0",
-        },
+def _pair_tab(pair: ContractPair, view: dict[str, object]):
+    ratio = pair.price_ratio
+    caption = (
+        "Thresholds "
+        f"open_low {format_threshold(ratio.open_low)} · "
+        f"close_target {format_threshold(ratio.close_target)} · "
+        f"open_high {format_threshold(ratio.open_high)}"
+    )
+    return dcc.Tab(
+        label=pair.name,
+        value=pair.name,
+        children=html.Div(
+            [
+                html.Div(
+                    view["status"],
+                    id={"type": "status", "pair": pair.name},
+                    style={**_CARD, "margin": "0 0 12px", "lineHeight": "1.5"},
+                ),
+                html.P(caption, style={"margin": "0 0 8px", "color": "#444"}),
+                html.Section(
+                    [
+                        html.H2(
+                            "Price ratio",
+                            style={"fontSize": "16px", "margin": "0 0 4px"},
+                        ),
+                        dcc.Graph(
+                            id={"type": "ratio-chart", "pair": pair.name},
+                            figure=view["figure"],
+                            config=_GRAPH_CONFIG,
+                            style=_GRAPH,
+                        ),
+                    ],
+                    style={**_CARD, "padding": "8px 10px 0"},
+                ),
+                html.Div(
+                    [
+                        html.H2(
+                            "Trades",
+                            style={"fontSize": "18px", "margin": "18px 0 8px"},
+                        ),
+                        _filters(pair.name),
+                        dash_table.DataTable(
+                            id={"type": "trades-table", "pair": pair.name},
+                            columns=[{"name": name, "id": name} for name in TRADE_COLUMNS],
+                            data=view["records"],
+                            page_size=10,
+                            sort_action="native",
+                            style_table={"overflowX": "auto"},
+                            style_header={
+                                "backgroundColor": "#eef1f4",
+                                "fontWeight": "600",
+                                "textAlign": "left",
+                            },
+                            style_cell={
+                                "padding": "6px 8px",
+                                "fontFamily": "inherit",
+                                "fontSize": "13px",
+                                "textAlign": "left",
+                                "whiteSpace": "nowrap",
+                                "overflow": "visible",
+                                "textOverflow": "clip",
+                                "minWidth": "0px",
+                                "width": "auto",
+                                "maxWidth": "none",
+                            },
+                        ),
+                    ],
+                    id={"type": "trades-panel", "pair": pair.name},
+                ),
+                dcc.Download(id={"type": "download-trades", "pair": pair.name}),
+            ],
+            className="pair-panel",
+        ),
     )
 
 
-def _filters():
+def _filters(pair_name: str):
     dropdown = {"width": "220px"}
     return html.Div(
         [
             html.Div(
                 [
-                    html.Label("Date range", htmlFor="date-range"),
-                    dcc.DatePickerRange(id="date-range", display_format="YYYY-MM-DD"),
+                    html.Label("Date range", htmlFor={"type": "date-range", "pair": pair_name}),
+                    dcc.DatePickerRange(
+                        id={"type": "date-range", "pair": pair_name},
+                        display_format="YYYY-MM-DD",
+                    ),
                 ]
             ),
             html.Div(
                 [
-                    html.Label("Side", htmlFor="side-filter"),
+                    html.Label("Side", htmlFor={"type": "side-filter", "pair": pair_name}),
                     dcc.Dropdown(
-                        id="side-filter",
+                        id={"type": "side-filter", "pair": pair_name},
                         options=[
                             {"label": "All sides", "value": "all"},
-                            {"label": "long_hydroxide", "value": "long_hydroxide"},
-                            {"label": "short_hydroxide", "value": "short_hydroxide"},
+                            {"label": "long_leading", "value": "long_leading"},
+                            {"label": "short_leading", "value": "short_leading"},
                         ],
                         value="all",
                         clearable=False,
@@ -264,9 +298,9 @@ def _filters():
             ),
             html.Div(
                 [
-                    html.Label("Event", htmlFor="event-filter"),
+                    html.Label("Event", htmlFor={"type": "event-filter", "pair": pair_name}),
                     dcc.Dropdown(
-                        id="event-filter",
+                        id={"type": "event-filter", "pair": pair_name},
                         options=[
                             {"label": "All events", "value": "all"},
                             {"label": "open", "value": "open"},
@@ -280,7 +314,7 @@ def _filters():
             ),
             html.Button(
                 "Export CSV",
-                id="export-csv",
+                id={"type": "export-csv", "pair": pair_name},
                 n_clicks=0,
                 style={"height": "36px", "padding": "0 14px", "cursor": "pointer"},
             ),
@@ -295,12 +329,11 @@ def _filters():
     )
 
 
-def _status(ticks: pd.DataFrame, filtered: pd.DataFrame) -> str:
-    if ticks.empty:
-        last = "no ticks"
-    else:
-        last = str(ticks["ts"].iloc[-1])
-    return f"{len(ticks)} ticks · last {last} · {len(filtered)} trades shown"
+def _pair_by_name(config: DashboardConfig, name: str) -> ContractPair:
+    for pair in config.pairs:
+        if pair.name == name:
+            return pair
+    raise KeyError(name)
 
 
 def _blank(value: str | None) -> str | None:
