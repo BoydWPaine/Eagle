@@ -173,7 +173,7 @@ Drive with real commands, not a description of them.
   the `sqlite3` binary) and counts rows in `ticks` and `trades`. The line
   reports both counts. `PASS` only when both are greater than zero. A missing
   file, a missing table, or a zero count is a `FAIL`, including the poll
-  interval and why a longer run or different `lce` thresholds would be
+  interval and why a longer run or different `price_ratio` thresholds would be
   needed. The harness does not insert rows, does not change thresholds, and
   does not read `config.example.yaml`'s original `storage.db_path` or any
   other database in the checkout (including `data/eagle.sqlite3` and
@@ -184,9 +184,11 @@ Drive with real commands, not a description of them.
   `<evidence>/session-idle.config.yaml`, with credential fields set to
   `blank`, `mode: sim`, `live_trading_confirmed: false`, `sessions.enforce:
   true`, and `storage.db_path` at `<evidence>/session-idle.sqlite3`. The
-  schedule comes from the example, which matches `eagle.sessions` defaults:
-  Beijing (`Asia/Shanghai`) weekdays `mon`–`fri`, windows `09:00:01`–`10:14:59`,
-  `10:30:01`–`11:29:59`, and `13:30:01`–`14:59:59`. There is no night window.
+  top-level schedule comes from the example and matches `eagle.sessions`
+  defaults: Beijing (`Asia/Shanghai`) weekdays `mon`–`fri`, windows
+  `09:00:01`–`10:14:59`, `10:30:01`–`11:29:59`, and `13:30:01`–`14:59:59`.
+  A pair may carry its own block. The gold pair adds `21:00:00`–`02:30:00`.
+  The idle config watches every pair.
   The engine clock is `datetime.now(UTC)` with no env override. `is_open` and
   `next_open` decide the instant.
   - Idle: `python -m eagle --config <evidence>/session-idle.config.yaml --mode sim`
@@ -194,10 +196,10 @@ Drive with real commands, not a description of them.
     `idle outside GFEX session` and leave `ticks` and `trades` at 0. The
     harness waits at most 15 seconds, then signals that pid. When the instant
     is already outside and the next open is at least 90 seconds away, the
-    config keeps the real windows. When the instant is inside a session, or
-    the next open is closer than 90 seconds, the harness sets
-    `sessions.weekdays` to the next weekday (`sessions.sessions` is the
-    fallback if `weekdays` is not a field) so the instant is closed, and the
+    config keeps the real windows. When any pair is inside a session, or a
+    next open is closer than 90 seconds, the harness sets `sessions.weekdays`
+    on the top-level block and on each pair block (`sessions.sessions` is the
+    fallback if `weekdays` is not a field) so every pair is closed, and the
     report names that hook. If neither field exists, the idle check prints
     `SKIP` and does not start the engine. That is not a pass.
   - Live refusal: `python -m eagle --config <evidence>/session-idle.config.yaml --mode live --ignore-sessions`
@@ -227,6 +229,37 @@ installs Playwright only after that URL is ready. If the dashboard is not on
 this ref, the screenshot step is `not present on this ref`. Do not write a
 placeholder image.
 
+Multi-pair checks run when `eagle/__main__.py`, `eagle/config.py`,
+`eagle/storage.py`, `eagle/engine.py`, `eagle/sessions.py`, and
+`config.example.yaml` are all present. Each one is its own line. A missing
+file prints `not present on this ref` for each of those lines.
+
+- `load_config` on `config.example.yaml` returns both `contract_pairs` in
+  file order, with the gold pair at 1 leading lot and 2 trailing lots.
+- Four temp configs under the evidence directory are rejected by that same
+  loader: a duplicate pair name, `open_high` equal to `open_low`, leading
+  `lots: 0`, and a file with no `contract_pairs` key. Credential fields in
+  those files are `blank`.
+- The sim database from the trade-history run has `ticks`, `trades`, and
+  `orders` rows for both pairs. A row's `pair` matches the pair that owns
+  its symbols (and, for a trade, that pair's lot sizes). No row has a blank
+  pair or some other name.
+- Gold orders are 1 lot on the leading leg and 2 lots on the trailing leg.
+- Per-pair sessions use the example windows, including gold
+  `21:00:00`–`02:30:00`. The engine's `clock` argument pins the instant, so
+  the result does not depend on the wall clock. Friday 23:30 Beijing and
+  Saturday 01:00 Beijing are both inside that night window: gold writes
+  ticks, trades, and orders, and lithium writes none. There is no clock env
+  var. `--ignore-sessions` is not passed.
+- A pre-pair SQLite file (the schema from before `pair` columns, including
+  the `fees` column) is opened with `Storage`, which is what the engine
+  opens on startup and where the migration runs. Rows are tagged
+  `lithium hydroxide / lithium carbonate`. Opening that file again leaves
+  the same row counts and the same contents.
+- When the dashboard URL is up, headless Chromium reads one tab per pair in
+  config order, checks that the visible tab's trades and position belong to
+  that pair, and downloads that tab's CSV. The CSV contains only that pair.
+
 Feature notes for each surface are under `features/`.
 
 ## Evidence
@@ -251,8 +284,11 @@ copied), `sim.poll`, `engine.pid`, `engine.log`, and `eagle.sqlite3` plus any
 sqlite wal or shm files the engine left. When the session-gating steps run,
 the directory also keeps `session-idle.config.yaml`, `session-idle.meta`,
 `session-idle.log`, `session-idle.pid`, `session-idle.sqlite3` (plus wal or
-shm if the engine created them), and `session-live.log`. Cleanup does not
-delete them.
+shm if the engine created them), and `session-live.log`. When the multi-pair
+steps run, the directory also keeps `pair-configs/` (the four rejected temp
+configs), `night-before.sqlite3`, `night-after.sqlite3`, `legacy.sqlite3`,
+the dashboard CSV downloads, and `multi-*.out` / `multi-*.err`. Cleanup does
+not delete them.
 
 The report you hand back must quote the script output and must list which
 steps were `not present on this ref`.
