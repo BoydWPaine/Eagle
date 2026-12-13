@@ -9,18 +9,19 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+from tests.backend.support import pair
 
 from eagle.engine import IDLE_CHECK_SECONDS, Engine
 from eagle.execution import PaperExecutor
 from eagle.market import LegQuote
-from eagle.sessions import SessionsConfig, is_open, next_open
+from eagle.sessions import SessionsConfig, SessionWindow, is_open, next_open
 from eagle.storage import Storage
-from eagle.strategy import StrategyParams
 
 SH = ZoneInfo("Asia/Shanghai")
 HX = ZoneInfo("America/Halifax")
 CFG = SessionsConfig()
-PARAMS = StrategyParams(0.85, 0.95, 0.90, 0.002)
+SPEC = pair()
+NAME = SPEC.name
 
 
 def _at(hour: int, minute: int, second: int, day: int = 9, month: int = 12) -> datetime:
@@ -183,18 +184,22 @@ def test_halifax_dst_transitions_do_not_change_results(tz_halifax):
     assert under_halifax == [(open_, nxt) for _, open_, nxt in cases]
 
 
-def _pair(hydroxide: float, carbonate: float = 100000.0):
-    return (
-        LegQuote("KQ.m@GFEX.li", "GFEX.li2706", hydroxide),
-        LegQuote("KQ.m@GFEX.lc", "GFEX.lc2609", carbonate),
-    )
+def _quotes(leading: float, trailing: float = 100000.0):
+    return {
+        SPEC.leading_leg.symbol: LegQuote(
+            SPEC.leading_leg.symbol, SPEC.leading_leg.symbol, leading
+        ),
+        SPEC.trailing_leg.symbol: LegQuote(
+            SPEC.trailing_leg.symbol, SPEC.trailing_leg.symbol, trailing
+        ),
+    }
 
 
-def _recording_market(polls: list[int], hydroxide: float):
+def _recording_market(polls: list[int], leading: float):
     class _Market:
         def poll(self):
             polls.append(1)
-            return _pair(hydroxide)
+            return _quotes(leading)
 
     return _Market()
 
@@ -207,8 +212,10 @@ def test_idle_loop_does_not_poll_decide_or_close(tmp_path, monkeypatch, caplog, 
     storage = Storage(tmp_path / "eagle.sqlite3")
     storage.insert_trade(
         "2026-12-09T01:00:01+00:00",
+        NAME,
         "open",
-        "long_hydroxide",
+        "long_leading",
+        2,
         2,
         80000,
         100000,
@@ -228,25 +235,23 @@ def test_idle_loop_does_not_poll_decide_or_close(tmp_path, monkeypatch, caplog, 
         storage=storage,
         market=_recording_market(polls, 90000),
         executor=PaperExecutor(),
-        params=PARAMS,
-        lots=2,
+        pairs=(SPEC,),
         order_type="limit",
         clock=lambda: _at(12, 0, 0),
         sleeper=_sleep,
-        enforce_sessions=True,
     )
     try:
-        assert engine.position is not None
-        assert engine.position.side == "long_hydroxide"
+        assert engine.position_for(NAME) is not None
+        assert engine.position_for(NAME).side == "long_leading"
         with caplog.at_level(logging.INFO, logger="eagle.engine"):
             with pytest.raises(_IdleStop):
                 engine.run(max_polls=1)
         assert polls == []
         assert slept == [IDLE_CHECK_SECONDS]
-        assert engine.position is not None
-        assert engine.position.side == "long_hydroxide"
+        assert engine.position_for(NAME) is not None
+        assert engine.position_for(NAME).side == "long_leading"
         assert [(row["event"], row["side"]) for row in storage.rows("trades")] == [
-            ("open", "long_hydroxide"),
+            ("open", "long_leading"),
         ]
         assert storage.rows("orders") == []
         assert storage.rows("ticks") == []
@@ -269,8 +274,7 @@ def test_idle_sleep_does_not_run_past_the_next_open(tmp_path):
         storage=storage,
         market=_recording_market([], 90000),
         executor=PaperExecutor(),
-        params=PARAMS,
-        lots=2,
+        pairs=(SPEC,),
         order_type="limit",
         clock=lambda: _at(9, 0, 0),
         sleeper=_sleep,
@@ -292,8 +296,7 @@ def test_run_polls_inside_a_session(tmp_path):
         storage=storage,
         market=_recording_market(polls, 90000),
         executor=PaperExecutor(),
-        params=PARAMS,
-        lots=2,
+        pairs=(SPEC,),
         order_type="limit",
         clock=lambda: _at(10, 0, 0),
         sleeper=slept.append,
@@ -316,12 +319,11 @@ def test_enforce_false_polls_outside_a_session(tmp_path):
         storage=storage,
         market=_recording_market(polls, 80000),
         executor=PaperExecutor(),
-        params=PARAMS,
-        lots=2,
+        pairs=(SPEC,),
         order_type="limit",
         clock=lambda: _at(12, 0, 0),
         sleeper=slept.append,
-        enforce_sessions=False,
+        ignore_sessions=True,
     )
     try:
         engine.run(max_polls=1)
@@ -330,3 +332,39 @@ def test_enforce_false_polls_outside_a_session(tmp_path):
         assert storage.rows("trades")[0]["event"] == "open"
     finally:
         storage.close()
+
+
+def _gold_clock() -> SessionsConfig:
+    return SessionsConfig(
+        sessions=(
+            SessionWindow(start="09:00:01", end="10:14:59"),
+            SessionWindow(start="10:30:01", end="11:29:59"),
+            SessionWindow(start="13:30:01", end="14:59:59"),
+            SessionWindow(start="21:00:00", end="02:30:00"),
+        )
+    )
+
+
+def test_overnight_window_belongs_to_the_start_weekday():
+    clock = _gold_clock()
+    friday_open = datetime(2026, 12, 11, 21, 0, 0, tzinfo=SH)
+    saturday_end = datetime(2026, 12, 12, 2, 30, 0, tzinfo=SH)
+    saturday_after = datetime(2026, 12, 12, 2, 30, 1, tzinfo=SH)
+    monday_morning = datetime(2026, 12, 14, 0, 30, 0, tzinfo=SH)
+    saturday_night = datetime(2026, 12, 12, 21, 0, 0, tzinfo=SH)
+    assert friday_open.strftime("%A") == "Friday"
+    assert is_open(friday_open, clock) is True
+    assert is_open(saturday_end, clock) is True
+    assert is_open(saturday_after, clock) is False
+    assert is_open(monday_morning, clock) is False
+    assert is_open(saturday_night, clock) is False
+    inside = datetime(2026, 12, 12, 1, 0, 0, tzinfo=SH)
+    assert is_open(inside, clock) is True
+    nxt = next_open(inside, clock).astimezone(SH)
+    assert nxt == datetime(2026, 12, 14, 9, 0, 1, tzinfo=SH)
+    # Friday 22:00 is inside the night window. The next start is Monday morning,
+    # not the Saturday continuation of the same window.
+    friday_night = datetime(2026, 12, 11, 22, 0, 0, tzinfo=SH)
+    assert next_open(friday_night, clock).astimezone(SH) == datetime(
+        2026, 12, 14, 9, 0, 1, tzinfo=SH
+    )

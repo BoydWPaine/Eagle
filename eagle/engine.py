@@ -1,31 +1,33 @@
-"""One poll: store the ratio, then open, close, or hold."""
+"""One poll: store each open pair's ratio, then open, close, or hold."""
 
 from __future__ import annotations
 
 import logging
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from eagle.config import FeesConfig, read_fees
+from eagle.config import ContractPair
 from eagle.execution import FILLED, ExecutionError, OrderReport, OrderRequest, PaperExecutor
-from eagle.fees import close_fee_kind, net_pnl, spread_fees
+from eagle.fees import close_fee_kind, net_pnl, pair_fees
 from eagle.market import LegQuote
-from eagle.sessions import SessionsConfig, is_open, next_open
+from eagle.sessions import is_open, next_open
 from eagle.storage import Storage, StoredPosition
 from eagle.strategy import (
     CLOSE,
     HOLD,
+    LEADING,
     OPEN,
+    TRAILING,
     Decision,
     StrategyParams,
     decide,
-    lce_ratio,
     leg_instructions,
-    trade_pnl,
+    pair_pnl,
+    price_ratio,
 )
 
 logger = logging.getLogger(__name__)
@@ -43,106 +45,147 @@ class Engine:
         storage: Storage,
         market: object,
         executor: object,
-        params: StrategyParams,
-        lots: int,
+        pairs: tuple[ContractPair, ...],
         order_type: str,
         clock: Clock | None = None,
         sleeper: Sleeper | None = None,
-        sessions: SessionsConfig | None = None,
-        enforce_sessions: bool = True,
-        fees: FeesConfig | None = None,
+        ignore_sessions: bool = False,
     ) -> None:
         if order_type not in ("market", "limit"):
             raise ExecutionError("order_type must be market or limit")
+        if not pairs:
+            raise ExecutionError("at least one contract pair is required")
         self.storage = storage
         self.market = market
         self.executor = executor
-        self.params = params
-        self.lots = lots
+        self.pairs = pairs
         self.order_type = order_type
         self.clock = clock or (lambda: datetime.now(UTC))
         self.sleeper = sleeper or time.sleep
-        self.sessions = sessions if sessions is not None else SessionsConfig()
-        self.enforce_sessions = enforce_sessions
-        self.fees = fees if fees is not None else read_fees(self.sessions)
-        self.position = storage.open_position()
+        self.ignore_sessions = ignore_sessions
+        self.positions: dict[str, StoredPosition | None] = {
+            pair.name: storage.open_position(pair.name) for pair in pairs
+        }
+
+    def position_for(self, name: str) -> StoredPosition | None:
+        return self.positions[name]
 
     def run(self, max_polls: int | None = None) -> None:
         polls = 0
         while max_polls is None or polls < max_polls:
-            if self.enforce_sessions:
-                self._wait_until_open()
-            hydroxide, carbonate = self.market.poll()
-            self.step(hydroxide, carbonate)
+            if not self.ignore_sessions:
+                self._wait_until_any_open()
+            quotes = self.market.poll()
+            self.step(quotes, respect_sessions=not self.ignore_sessions)
             polls += 1
 
-    def _wait_until_open(self) -> None:
-        """Sleep outside a GFEX session. Do not poll, decide, or send orders."""
-        announced: datetime | None = None
-        zone = ZoneInfo(self.sessions.timezone)
+    def _wait_until_any_open(self) -> None:
+        """Sleep only when every enforced pair is closed."""
+        announced: dict[str, datetime] = {}
         while True:
             now = self.clock()
-            if is_open(now, self.sessions):
+            if any(self._runnable(pair, now) for pair in self.pairs):
                 return
-            opens_at = next_open(now, self.sessions)
-            if opens_at != announced:
-                beijing = opens_at.astimezone(zone)
-                local = opens_at.astimezone()
-                logger.info(
-                    "idle outside GFEX session; next open Beijing %s local %s",
-                    beijing.isoformat(timespec="seconds"),
-                    local.isoformat(timespec="seconds"),
-                )
-                announced = opens_at
-            remaining = (opens_at - now.astimezone(UTC)).total_seconds()
+            soonest: datetime | None = None
+            for pair in self.pairs:
+                if not pair.sessions.enforce:
+                    continue
+                opens_at = next_open(now, pair.sessions)
+                if soonest is None or opens_at < soonest:
+                    soonest = opens_at
+                if opens_at != announced.get(pair.name):
+                    self._log_idle(pair, opens_at)
+                    announced[pair.name] = opens_at
+            if soonest is None:
+                return
+            remaining = (soonest - now.astimezone(UTC)).total_seconds()
             delay = min(remaining, IDLE_CHECK_SECONDS) if remaining > 0 else IDLE_CHECK_SECONDS
             self.sleeper(delay)
 
-    def step(self, hydroxide: LegQuote, carbonate: LegQuote) -> str:
-        if not _price_ok(hydroxide.last_price) or not _price_ok(carbonate.last_price):
-            logger.warning("skipping poll because a last price is missing or not positive")
+    def _runnable(self, pair: ContractPair, now: datetime) -> bool:
+        if self.ignore_sessions or not pair.sessions.enforce:
+            return True
+        return is_open(now, pair.sessions)
+
+    def step(
+        self,
+        quotes: Mapping[str, LegQuote],
+        *,
+        respect_sessions: bool = False,
+    ) -> dict[str, str]:
+        """Evaluate every pair. Session gating applies only when run() asks for it."""
+        now = self.clock() if respect_sessions else None
+        results: dict[str, str] = {}
+        for pair in self.pairs:
+            if respect_sessions and not self._runnable(pair, now):
+                continue
+            results[pair.name] = self._step_pair(pair, quotes)
+        return results
+
+    def _step_pair(self, pair: ContractPair, quotes: Mapping[str, LegQuote]) -> str:
+        leading = quotes.get(pair.leading_leg.symbol)
+        trailing = quotes.get(pair.trailing_leg.symbol)
+        if leading is None or trailing is None:
+            missing = pair.leading_leg.symbol if leading is None else pair.trailing_leg.symbol
+            logger.warning("pair=%s missing quote for %s", pair.name, missing)
             return "skip"
-        ratio = lce_ratio(hydroxide.last_price, carbonate.last_price)
-        lce = float(ratio)
-        side = self.position.side if self.position is not None else "flat"
-        decision = decide(side, ratio, self.params)
+        if not _price_ok(leading.last_price) or not _price_ok(trailing.last_price):
+            logger.warning(
+                "pair=%s skipping poll because a last price is missing or not positive",
+                pair.name,
+            )
+            return "skip"
+        ratio = price_ratio(leading.last_price, trailing.last_price)
+        ratio_float = float(ratio)
+        position = self.positions[pair.name]
+        side = position.side if position is not None else "flat"
+        params = StrategyParams(
+            open_low=pair.price_ratio.open_low,
+            open_high=pair.price_ratio.open_high,
+            close_target=pair.price_ratio.close_target,
+            close_tolerance=pair.price_ratio.close_tolerance,
+        )
+        decision = decide(side, ratio, params)
         ts = self._timestamp()
         logger.info(
-            "lce=%.6f hydroxide=%s %.2f bid=%s ask=%s "
-            "carbonate=%s %.2f bid=%s ask=%s position=%s action=%s",
-            lce,
-            hydroxide.symbol,
-            hydroxide.last_price,
-            _log_px(hydroxide.bid_price),
-            _log_px(hydroxide.ask_price),
-            carbonate.symbol,
-            carbonate.last_price,
-            _log_px(carbonate.bid_price),
-            _log_px(carbonate.ask_price),
+            "pair=%s ratio=%.6f leading=%s %.2f bid=%s ask=%s "
+            "trailing=%s %.2f bid=%s ask=%s position=%s action=%s",
+            pair.name,
+            ratio_float,
+            leading.symbol,
+            leading.last_price,
+            _log_px(leading.bid_price),
+            _log_px(leading.ask_price),
+            trailing.symbol,
+            trailing.last_price,
+            _log_px(trailing.bid_price),
+            _log_px(trailing.ask_price),
             side,
             decision.action,
         )
         self.storage.insert_tick(
             ts=ts,
-            hydroxide_symbol=hydroxide.symbol,
-            carbonate_symbol=carbonate.symbol,
-            hydroxide_price=hydroxide.last_price,
-            carbonate_price=carbonate.last_price,
-            lce=lce,
+            pair=pair.name,
+            leading_symbol=leading.symbol,
+            trailing_symbol=trailing.symbol,
+            leading_price=leading.last_price,
+            trailing_price=trailing.last_price,
+            ratio=ratio_float,
         )
         self.storage.commit()
         if decision.action == HOLD:
             return HOLD
         try:
-            requests = self._requests(decision, hydroxide, carbonate)
+            requests = self._requests(pair, decision, leading, trailing)
         except ExecutionError as exc:
-            logger.error("%s", exc)
+            logger.error("pair=%s %s", pair.name, exc)
             return "error"
         reports = self.executor.submit(requests)
         for report in reports:
             price = report.request.limit_price
             logger.info(
-                "order %s %s %s %s volume=%s price=%s status=%s filled=%s %s",
+                "pair=%s order %s %s %s %s volume=%s price=%s status=%s filled=%s %s",
+                pair.name,
                 report.request.leg,
                 report.request.symbol,
                 report.request.direction,
@@ -154,38 +197,48 @@ class Engine:
                 report.message,
             )
         try:
-            self._persist_reports(reports, ts)
+            self._persist_reports(pair, reports, ts)
             if not _fully_filled(reports):
                 self.storage.commit()
-                logger.error("legs were not all filled; position left unchanged")
+                logger.error("pair=%s legs were not all filled; position left unchanged", pair.name)
                 return "incomplete"
-            new_position = self._stage_trade(decision, hydroxide, carbonate, lce, ts)
+            self.positions[pair.name] = self._stage_trade(
+                pair, decision, leading, trailing, ratio_float, ts
+            )
             self.storage.commit()
         except Exception:
             self.storage.rollback()
             raise
-        self.position = new_position
         return decision.action
 
     def _requests(
         self,
+        pair: ContractPair,
         decision: Decision,
-        hydroxide: LegQuote,
-        carbonate: LegQuote,
+        leading: LegQuote,
+        trailing: LegQuote,
     ) -> list[OrderRequest]:
         if decision.side is None:
             raise ExecutionError("missing side on a trade decision")
-        lots = self.position.lots if decision.action == CLOSE and self.position else self.lots
-        quotes = {"hydroxide": hydroxide, "carbonate": carbonate}
+        position = self.positions[pair.name]
+        if decision.action == CLOSE and position is not None:
+            leading_lots = position.leading_lots
+            trailing_lots = position.trailing_lots
+        else:
+            leading_lots = pair.leading_leg.lots
+            trailing_lots = pair.trailing_leg.lots
+        quotes = {LEADING: leading, TRAILING: trailing}
         requests: list[OrderRequest] = []
-        for leg in leg_instructions(decision.action, decision.side, lots):
+        for leg in leg_instructions(decision.action, decision.side, leading_lots, trailing_lots):
             quote = quotes[leg.leg]
             if quote.tradable_symbol.startswith("KQ."):
                 raise ExecutionError(
                     f"{quote.symbol} has no tradable underlying yet; refusing to send the order"
                 )
             limit_price = (
-                None if self.order_type == "market" else _limit_price(quote, leg.direction)
+                None
+                if self.order_type == "market"
+                else _limit_price(pair.name, quote, leg.direction)
             )
             requests.append(
                 OrderRequest(
@@ -200,11 +253,12 @@ class Engine:
             )
         return requests
 
-    def _persist_reports(self, reports: list[OrderReport], ts: str) -> None:
+    def _persist_reports(self, pair: ContractPair, reports: list[OrderReport], ts: str) -> None:
         for report in reports:
             request = report.request
             order_id = self.storage.insert_order(
                 ts=ts,
+                pair=pair.name,
                 leg=request.leg,
                 symbol=request.symbol,
                 direction=request.direction,
@@ -224,69 +278,84 @@ class Engine:
 
     def _stage_trade(
         self,
+        pair: ContractPair,
         decision: Decision,
-        hydroxide: LegQuote,
-        carbonate: LegQuote,
-        lce: float,
+        leading: LegQuote,
+        trailing: LegQuote,
+        ratio: float,
         ts: str,
     ) -> StoredPosition | None:
         if decision.side is None:
             raise ExecutionError("missing side on a trade decision")
+        position = self.positions[pair.name]
         if decision.action == OPEN:
-            fees = spread_fees(
-                self.fees,
+            fees = pair_fees(
+                pair.leading_leg.fees,
+                pair.trailing_leg.fees,
                 OPEN,
-                self.lots,
-                hydroxide.last_price,
-                carbonate.last_price,
+                pair.leading_leg.lots,
+                pair.trailing_leg.lots,
+                leading.last_price,
+                trailing.last_price,
             )
             self.storage.insert_trade(
                 ts=ts,
+                pair=pair.name,
                 event=OPEN,
                 side=decision.side,
-                lots=self.lots,
-                hydroxide_price=hydroxide.last_price,
-                carbonate_price=carbonate.last_price,
-                lce=lce,
+                leading_lots=pair.leading_leg.lots,
+                trailing_lots=pair.trailing_leg.lots,
+                leading_price=leading.last_price,
+                trailing_price=trailing.last_price,
+                ratio=ratio,
                 pnl=None,
                 fees=fees,
             )
             return StoredPosition(
+                pair=pair.name,
                 side=decision.side,
-                lots=self.lots,
-                hydroxide_price=hydroxide.last_price,
-                carbonate_price=carbonate.last_price,
-                lce=lce,
+                leading_lots=pair.leading_leg.lots,
+                trailing_lots=pair.trailing_leg.lots,
+                leading_price=leading.last_price,
+                trailing_price=trailing.last_price,
+                ratio=ratio,
                 ts=ts,
                 fees=fees,
             )
-        if self.position is None:
+        if position is None:
             raise ExecutionError("close requested with no open position")
-        kind = close_fee_kind(datetime.fromisoformat(self.position.ts), datetime.fromisoformat(ts))
-        close_fees = spread_fees(
-            self.fees,
+        kind = close_fee_kind(datetime.fromisoformat(position.ts), datetime.fromisoformat(ts))
+        close_fees = pair_fees(
+            pair.leading_leg.fees,
+            pair.trailing_leg.fees,
             kind,
-            self.position.lots,
-            hydroxide.last_price,
-            carbonate.last_price,
+            position.leading_lots,
+            position.trailing_lots,
+            leading.last_price,
+            trailing.last_price,
         )
-        gross = trade_pnl(
-            self.position.side,
-            self.position.lots,
-            self.position.hydroxide_price,
-            self.position.carbonate_price,
-            hydroxide.last_price,
-            carbonate.last_price,
+        gross = pair_pnl(
+            position.side,
+            position.leading_lots,
+            position.trailing_lots,
+            pair.leading_leg.fees.lot_size,
+            pair.trailing_leg.fees.lot_size,
+            position.leading_price,
+            position.trailing_price,
+            leading.last_price,
+            trailing.last_price,
         )
         self.storage.insert_trade(
             ts=ts,
+            pair=pair.name,
             event=CLOSE,
-            side=self.position.side,
-            lots=self.position.lots,
-            hydroxide_price=hydroxide.last_price,
-            carbonate_price=carbonate.last_price,
-            lce=lce,
-            pnl=net_pnl(gross, self.position.fees, close_fees),
+            side=position.side,
+            leading_lots=position.leading_lots,
+            trailing_lots=position.trailing_lots,
+            leading_price=leading.last_price,
+            trailing_price=trailing.last_price,
+            ratio=ratio,
+            pnl=net_pnl(gross, position.fees, close_fees),
             fees=close_fees,
         )
         return None
@@ -297,15 +366,27 @@ class Engine:
             raise ExecutionError("clock must return a timezone-aware datetime")
         return moment.isoformat()
 
+    def _log_idle(self, pair: ContractPair, opens_at: datetime) -> None:
+        zone = ZoneInfo(pair.sessions.timezone)
+        beijing = opens_at.astimezone(zone)
+        local = opens_at.astimezone()
+        logger.info(
+            "idle outside GFEX session; pair=%s next open Beijing %s local %s",
+            pair.name,
+            beijing.isoformat(timespec="seconds"),
+            local.isoformat(timespec="seconds"),
+        )
+
 
 def _price_ok(price: float) -> bool:
     return math.isfinite(price) and price > 0
 
 
-def _limit_price(quote: LegQuote, direction: str) -> float:
+def _limit_price(pair_name: str, quote: LegQuote, direction: str) -> float:
     """Cross the spread: buy at the ask, sell at the bid.
 
     A missing, non-finite, or non-positive side falls back to the last price.
+    tick_size is not consulted.
     """
     if direction == "BUY":
         side, raw = "ask", quote.ask_price
@@ -316,7 +397,8 @@ def _limit_price(quote: LegQuote, direction: str) -> float:
     chosen = _positive_price(raw)
     if chosen is None:
         logger.warning(
-            "%s %s has no usable %s; using last price",
+            "pair=%s %s %s has no usable %s; using last price",
+            pair_name,
             quote.symbol,
             direction,
             side,
@@ -363,30 +445,33 @@ OFFLINE_HALF_SPREAD = 10.0
 
 
 class OfflineFeed:
-    """Last prices for sim and backtest when no TqSdk session is opened."""
+    """Last prices for sim and backtest when no TqSdk session is opened.
+
+    Every pair sees the same leading and trailing prices on a poll, so each
+    pair's ratio matches the built-in sequence 0.80, 0.88, 0.90, 0.90.
+    """
 
     def __init__(
         self,
-        hydroxide_symbol: str,
-        carbonate_symbol: str,
+        pairs: tuple[ContractPair, ...],
         interval_s: float,
         quotes: tuple[tuple[float, float], ...] = OFFLINE_QUOTES,
     ) -> None:
-        self.hydroxide_symbol = hydroxide_symbol
-        self.carbonate_symbol = carbonate_symbol
+        self.pairs = pairs
         self.interval_s = interval_s
         self.quotes = quotes
         self.index = 0
 
-    def poll(self) -> tuple[LegQuote, LegQuote]:
+    def poll(self) -> dict[str, LegQuote]:
         if self.interval_s > 0:
             time.sleep(self.interval_s)
-        hydroxide, carbonate = self.quotes[self.index % len(self.quotes)]
+        leading_px, trailing_px = self.quotes[self.index % len(self.quotes)]
         self.index += 1
-        return (
-            _offline_quote(self.hydroxide_symbol, hydroxide),
-            _offline_quote(self.carbonate_symbol, carbonate),
-        )
+        found: dict[str, LegQuote] = {}
+        for pair in self.pairs:
+            found[pair.leading_leg.symbol] = _offline_quote(pair.leading_leg.symbol, leading_px)
+            found[pair.trailing_leg.symbol] = _offline_quote(pair.trailing_leg.symbol, trailing_px)
+        return found
 
 
 def run_offline_session(
@@ -397,7 +482,8 @@ def run_offline_session(
 ) -> None:
     """Run sim or backtest without TqAuth.
 
-    `sim` polls until interrupted. `backtest` replays one cycle and returns.
+    `sim` polls until interrupted, or until `max_polls` when that is set.
+    `backtest` replays one cycle and returns.
     """
     if mode not in {"sim", "backtest"}:
         raise ExecutionError("offline session is only for sim or backtest")
@@ -410,27 +496,19 @@ def run_offline_session(
         db_path.parent.mkdir(parents=True, exist_ok=True)
     storage = Storage(db_path)
     try:
-        enforce = bool(config.sessions.enforce) and not ignore_sessions
+        names = ", ".join(pair.name for pair in config.contract_pairs)
         engine = Engine(
             storage=storage,
-            market=OfflineFeed(
-                config.hydroxide_symbol,
-                config.carbonate_symbol,
-                interval,
-            ),
+            market=OfflineFeed(config.contract_pairs, interval),
             executor=PaperExecutor(),
-            params=config.strategy_params(),
-            lots=config.lots,
+            pairs=config.contract_pairs,
             order_type=config.order_type,
-            sessions=config.sessions,
-            enforce_sessions=enforce,
-            fees=config.fees,
+            ignore_sessions=ignore_sessions,
         )
         logger.info(
-            "offline %s: no TqAuth hydroxide=%s carbonate=%s db=%s",
+            "offline %s: no TqAuth pairs=%s db=%s",
             mode,
-            config.hydroxide_symbol,
-            config.carbonate_symbol,
+            names,
             db_path,
         )
         engine.run(max_polls=polls)
@@ -457,4 +535,13 @@ def _offline_tradable(symbol: str) -> str:
     return symbol
 
 
-__all__ = ["Engine", "run_offline_session"]
+def leg_symbols(pairs: tuple[ContractPair, ...]) -> tuple[str, ...]:
+    """Configured quote symbols in pair order, leading then trailing."""
+    symbols: list[str] = []
+    for pair in pairs:
+        symbols.append(pair.leading_leg.symbol)
+        symbols.append(pair.trailing_leg.symbol)
+    return tuple(symbols)
+
+
+__all__ = ["Engine", "leg_symbols", "run_offline_session"]

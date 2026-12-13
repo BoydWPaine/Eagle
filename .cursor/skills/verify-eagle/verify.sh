@@ -372,7 +372,7 @@ target.write_text(
     encoding="utf-8",
 )
 written = target.read_text(encoding="utf-8")
-if any(marker in written for marker in ("YOUR_TQSDK", "YOUR_BROKER")):
+if any(marker in written for marker in ("YOUR_TQ", "YOUR_BROKER")):
     target.unlink(missing_ok=True)
     raise SystemExit("refusing to keep sim config; example credential text remained")
 reloaded = yaml.safe_load(written)
@@ -1034,6 +1034,40 @@ def far_window(moment):
     )
 
 
+def session_nodes(mapping):
+    """Top-level sessions plus any pair that carries its own block."""
+    nodes = []
+    top = mapping.get("sessions")
+    if isinstance(top, dict):
+        nodes.append(top)
+    pairs = mapping.get("contract_pairs")
+    if isinstance(pairs, list):
+        for item in pairs:
+            if isinstance(item, dict) and isinstance(item.get("sessions"), dict):
+                nodes.append(item["sessions"])
+    return nodes
+
+
+def resolved_schedules(mapping):
+    """One SessionsConfig per pair. A pair with no block uses the top-level schedule."""
+    raw = mapping.get("sessions", None)
+    top = SessionsConfig() if raw is None else SessionsConfig.model_validate(raw)
+    pairs = mapping.get("contract_pairs")
+    if not isinstance(pairs, list) or not pairs:
+        return [top]
+    found = []
+    for item in pairs:
+        if isinstance(item, dict) and isinstance(item.get("sessions"), dict):
+            found.append(SessionsConfig.model_validate(item["sessions"]))
+        else:
+            found.append(top)
+    return found
+
+
+def all_closed_enough(mapping, moment):
+    return all(closed_enough(item, moment) for item in resolved_schedules(mapping))
+
+
 blank_credentials(data)
 data["mode"] = "sim"
 data["live_trading_confirmed"] = False
@@ -1063,35 +1097,56 @@ now = datetime.now(UTC)
 zone = ZoneInfo(cfg.timezone)
 session_local = now.astimezone(zone)
 beijing = now.astimezone(ZoneInfo("Asia/Shanghai"))
-was_inside = is_open(now, cfg)
+schedules = resolved_schedules(data)
+was_inside = any(is_open(now, item) for item in schedules)
+was_soon = False
 opens_at = upcoming(cfg, now)
-was_soon = opens_at is not None and (opens_at - now).total_seconds() < MARGIN_S
+for item in schedules:
+    if is_open(now, item):
+        continue
+    opens_at_item = upcoming(item, now)
+    if opens_at_item is not None and (opens_at_item - now).total_seconds() < MARGIN_S:
+        was_soon = True
+        if opens_at is None or opens_at_item < opens_at:
+            opens_at = opens_at_item
+        break
 hook = "none"
 action = "run"
 reason = "none"
 fields = set(SessionsConfig.model_fields)
+saved_sessions = data.get("sessions")
+saved_pairs = data.get("contract_pairs")
 
 if was_inside or was_soon:
+    import copy
+
+    saved_sessions = copy.deepcopy(data.get("sessions"))
+    saved_pairs = copy.deepcopy(data.get("contract_pairs"))
     forced = None
     hook_name = "none"
     if "weekdays" in fields:
         other = WEEKDAYS[(session_local.weekday() + 1) % 7]
-        data["sessions"]["weekdays"] = [other]
-        trial = SessionsConfig.model_validate(data["sessions"])
-        if closed_enough(trial, now):
-            forced = trial
+        for node in session_nodes(data):
+            node["weekdays"] = [other]
+        if all_closed_enough(data, now):
+            forced = resolved_schedules(data)[0]
             hook_name = f"sessions.weekdays=[{other}]"
     if forced is None and "sessions" in fields:
+        data["sessions"] = copy.deepcopy(saved_sessions)
+        data["contract_pairs"] = copy.deepcopy(saved_pairs)
         start, end = far_window(session_local)
-        data["sessions"]["sessions"] = [{"start": start, "end": end}]
-        if "weekdays" in fields:
-            data["sessions"]["weekdays"] = list(WEEKDAYS)
-        trial = SessionsConfig.model_validate(data["sessions"])
-        if closed_enough(trial, now):
-            forced = trial
+        window = [{"start": start, "end": end}]
+        for node in session_nodes(data):
+            node["sessions"] = window
+            if "weekdays" in fields:
+                node["weekdays"] = list(WEEKDAYS)
+        if all_closed_enough(data, now):
+            forced = resolved_schedules(data)[0]
             hook_name = f"sessions.sessions=[{start}-{end}]"
     if forced is None:
-        data["sessions"] = as_dict(base)
+        data["sessions"] = copy.deepcopy(saved_sessions) if saved_sessions is not None else as_dict(base)
+        if saved_pairs is not None:
+            data["contract_pairs"] = copy.deepcopy(saved_pairs)
         cfg = SessionsConfig.model_validate(data["sessions"])
         if "weekdays" in fields or "sessions" in fields:
             action = "fail"
@@ -1107,7 +1162,7 @@ if was_inside or was_soon:
 if action == "run":
     data["sessions"] = as_dict(cfg)
     cfg = SessionsConfig.model_validate(data["sessions"])
-    if not closed_enough(cfg, now):
+    if not all_closed_enough(data, now):
         action = "fail"
         reason = "instant_still_inside_session"
 
@@ -1116,7 +1171,7 @@ target.write_text(
     encoding="utf-8",
 )
 written = target.read_text(encoding="utf-8")
-if any(marker in written for marker in ("YOUR_TQSDK", "YOUR_BROKER")):
+if any(marker in written for marker in ("YOUR_TQ", "YOUR_BROKER")):
     target.unlink(missing_ok=True)
     raise SystemExit("refusing to keep session config; example credential text remained")
 reloaded = yaml.safe_load(written)
@@ -1139,7 +1194,7 @@ except Exception as exc:
 if reloaded_cfg.enforce is not True:
     target.unlink(missing_ok=True)
     raise SystemExit("sessions.enforce was not true")
-if action == "run" and not closed_enough(reloaded_cfg, now):
+if action == "run" and not all_closed_enough(reloaded, now):
     action = "fail"
     reason = "reloaded_config_not_outside_session"
     cfg = reloaded_cfg

@@ -8,8 +8,8 @@ import os
 import sys
 from pathlib import Path
 
-from eagle.config import Config, ConfigError, load_config, offline_config
-from eagle.engine import Engine, run_offline_session
+from eagle.config import Config, ConfigError, ContractPair, load_config, offline_config
+from eagle.engine import Engine, leg_symbols, run_offline_session
 from eagle.execution import TqExecutor, resolve_backend
 from eagle.market import MarketError, TqMarket, connect
 from eagle.storage import Storage, StorageError
@@ -50,12 +50,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Refused when mode is live."
         ),
     )
+    parser.add_argument(
+        "--max-polls",
+        type=int,
+        default=None,
+        help=("Sim and backtest only: exit after N polls. Refused when mode is live."),
+    )
     return parser.parse_args(argv)
 
 
-def session_override_refused(mode: str, enforce: bool, ignore_sessions: bool) -> bool:
-    """Live mode cannot turn GFEX session enforcement off."""
-    return mode == "live" and (ignore_sessions or not enforce)
+def session_override_refused(
+    mode: str,
+    ignore_sessions: bool,
+    pairs: tuple[ContractPair, ...],
+) -> bool:
+    """Live mode cannot turn session enforcement off for the process or any pair."""
+    if mode != "live":
+        return False
+    if ignore_sessions:
+        return True
+    return any(not pair.sessions.enforce for pair in pairs)
 
 
 def requested_mode(cli_mode: str | None) -> str | None:
@@ -83,6 +97,9 @@ def main(
     in_stream = sys.stdin if stdin is None else stdin
     out_stream = sys.stdout if stdout is None else stdout
     args = parse_args(argv)
+    if args.max_polls is not None and args.max_polls < 1:
+        print("error: --max-polls must be >= 1", file=sys.stderr)
+        return 1
     mode = requested_mode(args.mode)
     config_path = Path(args.config)
     if mode in {"sim", "backtest"} and not config_path.is_file():
@@ -91,7 +108,12 @@ def main(
             f"offline {mode}: config file not found, using built-in defaults, no TqAuth\n"
         )
         try:
-            run_offline_session(config, mode, ignore_sessions=args.ignore_sessions)
+            run_offline_session(
+                config,
+                mode,
+                max_polls=args.max_polls,
+                ignore_sessions=args.ignore_sessions,
+            )
         except KeyboardInterrupt:
             out_stream.write("stopped\n")
         return 0
@@ -101,7 +123,10 @@ def main(
         print(f"config error: {exc}", file=sys.stderr)
         return 1
     effective = mode if mode in RUN_MODES else config.mode
-    if session_override_refused(effective, config.sessions.enforce, args.ignore_sessions):
+    if args.max_polls is not None and effective == "live":
+        print("error: --max-polls is only available in sim and backtest", file=sys.stderr)
+        return 1
+    if session_override_refused(effective, args.ignore_sessions, config.contract_pairs):
         print(
             "error: refusing to disable GFEX session enforcement in live mode",
             file=sys.stderr,
@@ -110,7 +135,12 @@ def main(
     if mode in {"sim", "backtest"}:
         out_stream.write(f"offline {mode}: no TqAuth\n")
         try:
-            run_offline_session(config, mode, ignore_sessions=args.ignore_sessions)
+            run_offline_session(
+                config,
+                mode,
+                max_polls=args.max_polls,
+                ignore_sessions=args.ignore_sessions,
+            )
         except KeyboardInterrupt:
             out_stream.write("stopped\n")
         return 0
@@ -129,30 +159,23 @@ def main(
     storage: Storage | None = None
     try:
         storage = Storage(config.db_path)
-        market = TqMarket(
-            api,
-            config.hydroxide_symbol,
-            config.carbonate_symbol,
-            config.poll_interval_seconds,
-        )
+        symbols = leg_symbols(config.contract_pairs)
+        market = TqMarket(api, symbols, config.poll_interval_seconds)
         engine = Engine(
             storage=storage,
             market=market,
             executor=TqExecutor(api),
-            params=config.strategy_params(),
-            lots=config.lots,
+            pairs=config.contract_pairs,
             order_type=config.order_type,
-            sessions=config.sessions,
-            enforce_sessions=config.sessions.enforce and not args.ignore_sessions,
+            ignore_sessions=args.ignore_sessions,
         )
         logger.info(
-            "started backend=%s hydroxide=%s carbonate=%s order_type=%s",
+            "started backend=%s order_type=%s pairs=%s",
             backend,
-            config.hydroxide_symbol,
-            config.carbonate_symbol,
             config.order_type,
+            ", ".join(pair.name for pair in config.contract_pairs),
         )
-        engine.run()
+        engine.run(max_polls=args.max_polls)
     except KeyboardInterrupt:
         out_stream.write("stopped\n")
         return 0
@@ -174,17 +197,11 @@ def _with_mode(config: Config, mode: str) -> Config:
         broker=config.broker,
         mode=mode,
         live_trading_confirmed=config.live_trading_confirmed,
-        hydroxide_symbol=config.hydroxide_symbol,
-        carbonate_symbol=config.carbonate_symbol,
         poll_interval_seconds=config.poll_interval_seconds,
-        lots=config.lots,
-        open_low=config.open_low,
-        open_high=config.open_high,
-        close_target=config.close_target,
-        close_tolerance=config.close_tolerance,
         order_type=config.order_type,
         db_path=config.db_path,
         sessions=config.sessions,
+        contract_pairs=config.contract_pairs,
     )
 
 

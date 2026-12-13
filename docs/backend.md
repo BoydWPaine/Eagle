@@ -315,7 +315,8 @@ not currently name `config.yaml` or `eagle.sqlite3`; keep them out of commits.
 
 Multi-pair column names, the pair list, and the per-pair queries are in
 [Dashboard data contract](#dashboard-data-contract). Implement that section.
-The DDL below is what the current code creates.
+The DDL below is the pre-migration shape. The engine creates the schema in
+Dashboard data contract.
 
 `storage.db_path` is a sqlite file. The connection enables foreign keys and WAL so
 a reader can run while the engine writes. One poll commits the tick first,
@@ -924,6 +925,7 @@ functions. The engine path uses the new ones.
 ```python
 def example_fees() -> FeesConfig: ...
 
+
 def spread_fees(
     fees: FeesConfig,
     kind: str,
@@ -931,6 +933,7 @@ def spread_fees(
     hydroxide_price: float,
     carbonate_price: float,
 ) -> float: ...
+
 
 def trade_pnl(
     side: str,
@@ -956,7 +959,9 @@ The new engine helpers, also fixed:
 LONG_LEADING = "long_leading"
 SHORT_LEADING = "short_leading"
 
+
 def price_ratio(leading_price: float, trailing_price: float) -> Decimal: ...
+
 
 def pair_pnl(
     side: str,
@@ -969,6 +974,7 @@ def pair_pnl(
     exit_leading: float,
     exit_trailing: float,
 ) -> float: ...
+
 
 def pair_fees(
     leading: LegFees,

@@ -86,23 +86,21 @@ def connect(config: Config, backend: str) -> object:
 
 
 class TqMarket:
-    """Poll both legs together on `poll_interval_seconds`."""
+    """Poll every leg on one TqApi session."""
 
     def __init__(
         self,
         api: object,
-        hydroxide_symbol: str,
-        carbonate_symbol: str,
+        symbols: tuple[str, ...],
         poll_interval_seconds: float,
     ) -> None:
         self.api = api
-        self.hydroxide_symbol = hydroxide_symbol
-        self.carbonate_symbol = carbonate_symbol
+        self.symbols = symbols
         self.poll_interval_seconds = poll_interval_seconds
-        self._hydroxide = api.get_quote(hydroxide_symbol)
-        self._carbonate = api.get_quote(carbonate_symbol)
+        # One subscription per symbol. Config rejects a repeated symbol.
+        self._quotes = {symbol: api.get_quote(symbol) for symbol in symbols}
 
-    def poll(self) -> tuple[LegQuote, LegQuote]:
+    def poll(self) -> dict[str, LegQuote]:
         deadline = time.time() + self.poll_interval_seconds
         while True:
             remaining = deadline - time.time()
@@ -111,10 +109,7 @@ class TqMarket:
             updated = self.api.wait_update(deadline=time.time() + remaining)
             if not updated:
                 break
-        return (
-            _from_tq(self._hydroxide, self.hydroxide_symbol),
-            _from_tq(self._carbonate, self.carbonate_symbol),
-        )
+        return {symbol: _from_tq(quote, symbol) for symbol, quote in self._quotes.items()}
 
 
 def _from_tq(quote: object, configured: str) -> LegQuote:
