@@ -184,11 +184,11 @@ Drive with real commands, not a description of them.
   `<evidence>/session-idle.config.yaml`, with credential fields set to
   `blank`, `mode: sim`, `live_trading_confirmed: false`, `sessions.enforce:
   true`, and `storage.db_path` at `<evidence>/session-idle.sqlite3`. The
-  top-level schedule comes from the example and matches `eagle.sessions`
+  top-level schedule comes from the example and matches `SessionsConfig()`
   defaults: Beijing (`Asia/Shanghai`) weekdays `mon`–`fri`, windows
-  `09:00:01`–`10:14:59`, `10:30:01`–`11:29:59`, and `13:30:01`–`14:59:59`.
-  A pair may carry its own block. The gold pair adds `21:00:00`–`02:30:00`.
-  The idle config watches every pair.
+  `09:00:00`–`10:15:00`, `10:30:00`–`11:30:00`, and `13:30:00`–`15:00:00`.
+  The report's `defaults_match` is `yes`. A pair may carry its own block.
+  Gold and silver add `21:00:00`–`02:30:00`. The idle config watches every pair.
   The engine clock is `datetime.now(UTC)` with no env override. `is_open` and
   `next_open` decide the instant.
   - Idle: `python -m eagle --config <evidence>/session-idle.config.yaml --mode sim`
@@ -234,23 +234,25 @@ Multi-pair checks run when `eagle/__main__.py`, `eagle/config.py`,
 `config.example.yaml` are all present. Each one is its own line. A missing
 file prints `not present on this ref` for each of those lines.
 
-- `load_config` on `config.example.yaml` returns both `contract_pairs` in
-  file order, with the gold pair at 1 leading lot and 2 trailing lots.
+- `load_config` on `config.example.yaml` returns the four `contract_pairs`
+  in file order: Lithium, Silicon, Gold, Silver. Gold is 1 leading lot and
+  1 trailing lot.
 - Four temp configs under the evidence directory are rejected by that same
   loader: a duplicate pair name, `open_high` equal to `open_low`, leading
   `lots: 0`, and a file with no `contract_pairs` key. Credential fields in
   those files are `blank`.
 - The sim database from the trade-history run has `ticks`, `trades`, and
-  `orders` rows for both pairs. A row's `pair` matches the pair that owns
+  `orders` rows for every pair. A row's `pair` matches the pair that owns
   its symbols (and, for a trade, that pair's lot sizes). No row has a blank
   pair or some other name.
-- Gold orders are 1 lot on the leading leg and 2 lots on the trailing leg.
-- Per-pair sessions use the example windows, including gold
-  `21:00:00`–`02:30:00`. The engine's `clock` argument pins the instant, so
-  the result does not depend on the wall clock. Friday 23:30 Beijing and
-  Saturday 01:00 Beijing are both inside that night window: gold writes
-  ticks, trades, and orders, and lithium writes none. There is no clock env
-  var. `--ignore-sessions` is not passed.
+- Gold orders are 1 lot on the leading leg and 1 lot on the trailing leg.
+- Per-pair sessions use the example windows. Gold and silver include
+  `21:00:00`–`02:30:00`. Lithium and silicon use the day windows only. The
+  engine's `clock` argument pins the instant, so the result does not depend
+  on the wall clock. Friday 23:30 Beijing and Saturday 01:00 Beijing are
+  both inside that night window: gold and silver write ticks, trades, and
+  orders, and lithium and silicon write none. There is no clock env var.
+  `--ignore-sessions` is not passed.
 - A pre-pair SQLite file (the schema from before `pair` columns, including
   the `fees` column) is opened with `Storage`, which is what the engine
   opens on startup and where the migration runs. Rows are tagged

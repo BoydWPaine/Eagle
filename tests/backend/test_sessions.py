@@ -52,19 +52,25 @@ def tz_halifax():
 @pytest.mark.parametrize(
     ("hour", "minute", "second", "open_"),
     [
-        (9, 0, 0, False),
+        (8, 59, 59, False),
+        (9, 0, 0, True),
         (9, 0, 1, True),
         (10, 14, 59, True),
-        (10, 15, 0, False),
-        (10, 30, 0, False),
+        (10, 15, 0, True),
+        (10, 15, 1, False),
+        (10, 29, 59, False),
+        (10, 30, 0, True),
         (10, 30, 1, True),
         (11, 29, 59, True),
-        (11, 30, 0, False),
+        (11, 30, 0, True),
+        (11, 30, 1, False),
         (12, 0, 0, False),
-        (13, 30, 0, False),
+        (13, 29, 59, False),
+        (13, 30, 0, True),
         (13, 30, 1, True),
         (14, 59, 59, True),
-        (15, 0, 0, False),
+        (15, 0, 0, True),
+        (15, 0, 1, False),
     ],
 )
 def test_weekday_session_edges(hour, minute, second, open_):
@@ -89,34 +95,38 @@ def test_friday_evening_halifax_is_saturday_beijing():
     assert beijing.isoformat(timespec="seconds") == "2026-12-12T09:00:01+08:00"
     assert is_open(friday_evening, CFG) is False
     assert is_open(friday_evening.astimezone(UTC), CFG) is False
-    assert next_open(friday_evening, CFG) == datetime(2026, 12, 14, 1, 0, 1, tzinfo=UTC)
+    assert next_open(friday_evening, CFG) == datetime(2026, 12, 14, 1, 0, 0, tzinfo=UTC)
 
 
 def test_sunday_evening_halifax_crosses_into_monday_beijing():
-    # Sunday 21:00:00 AST is Monday 09:00:00 Beijing (still closed).
-    # One second later Beijing is inside the first session.
-    just_before = datetime(2026, 12, 13, 21, 0, 0, tzinfo=HX)
-    opened = datetime(2026, 12, 13, 21, 0, 1, tzinfo=HX)
-    assert just_before.astimezone(SH).isoformat(timespec="seconds") == "2026-12-14T09:00:00+08:00"
-    assert opened.astimezone(SH).isoformat(timespec="seconds") == "2026-12-14T09:00:01+08:00"
+    # Sunday 20:59:59 AST is Monday 08:59:59 Beijing (still closed).
+    # One second later Beijing is 09:00:00, the first session's inclusive start.
+    just_before = datetime(2026, 12, 13, 20, 59, 59, tzinfo=HX)
+    opened = datetime(2026, 12, 13, 21, 0, 0, tzinfo=HX)
+    assert just_before.astimezone(SH).isoformat(timespec="seconds") == "2026-12-14T08:59:59+08:00"
+    assert opened.astimezone(SH).isoformat(timespec="seconds") == "2026-12-14T09:00:00+08:00"
     assert is_open(just_before, CFG) is False
     assert is_open(opened, CFG) is True
-    assert next_open(just_before, CFG) == datetime(2026, 12, 14, 1, 0, 1, tzinfo=UTC)
-    assert next_open(opened, CFG) == datetime(2026, 12, 14, 2, 30, 1, tzinfo=UTC)
+    assert next_open(just_before, CFG) == datetime(2026, 12, 14, 1, 0, 0, tzinfo=UTC)
+    assert next_open(opened, CFG) == datetime(2026, 12, 14, 2, 30, 0, tzinfo=UTC)
 
 
 @pytest.mark.parametrize(
     ("moment", "expected"),
     [
-        (_at(9, 0, 0), _at(9, 0, 1)),
-        (_at(10, 15, 0), _at(10, 30, 1)),
-        (_at(11, 30, 0), _at(13, 30, 1)),
-        (_at(12, 0, 0), _at(13, 30, 1)),
-        (_at(13, 30, 0), _at(13, 30, 1)),
-        (_at(15, 0, 0), _at(9, 0, 1, day=10)),
-        (_at(15, 0, 0, day=11), _at(9, 0, 1, day=14)),
-        (_at(10, 0, 0, day=12), _at(9, 0, 1, day=14)),
-        (_at(23, 0, 0, day=13), _at(9, 0, 1, day=14)),
+        (_at(8, 59, 59), _at(9, 0, 0)),
+        (_at(9, 0, 0), _at(10, 30, 0)),
+        (_at(10, 15, 0), _at(10, 30, 0)),
+        (_at(10, 15, 1), _at(10, 30, 0)),
+        (_at(11, 30, 0), _at(13, 30, 0)),
+        (_at(11, 30, 1), _at(13, 30, 0)),
+        (_at(12, 0, 0), _at(13, 30, 0)),
+        (_at(13, 30, 0), _at(9, 0, 0, day=10)),
+        (_at(15, 0, 0), _at(9, 0, 0, day=10)),
+        (_at(15, 0, 1), _at(9, 0, 0, day=10)),
+        (_at(15, 0, 0, day=11), _at(9, 0, 0, day=14)),
+        (_at(10, 0, 0, day=12), _at(9, 0, 0, day=14)),
+        (_at(23, 0, 0, day=13), _at(9, 0, 0, day=14)),
     ],
 )
 def test_next_open_including_across_the_weekend(moment, expected):
@@ -140,32 +150,32 @@ def test_halifax_dst_transitions_do_not_change_results(tz_halifax):
     # March 8 06:30 UTC is after the spring-forward gap (Sunday afternoon Beijing).
     # March 9 01:00:01 UTC is Monday 09:00:01 Beijing and still Sunday evening in Halifax.
     # November 1 05:30 and 06:30 UTC are the two 01:30 local times on the fall-back.
-    # November 2 01:00:01 UTC is the Monday open, Sunday evening in Halifax.
+    # November 2 01:00:01 UTC is one second after the Monday 09:00:00 Beijing open.
     cases = (
         (
             datetime(2026, 3, 8, 6, 30, tzinfo=UTC),
             False,
-            datetime(2026, 3, 9, 1, 0, 1, tzinfo=UTC),
+            datetime(2026, 3, 9, 1, 0, 0, tzinfo=UTC),
         ),
         (
             datetime(2026, 3, 9, 1, 0, 1, tzinfo=UTC),
             True,
-            datetime(2026, 3, 9, 2, 30, 1, tzinfo=UTC),
+            datetime(2026, 3, 9, 2, 30, 0, tzinfo=UTC),
         ),
         (
             datetime(2026, 11, 1, 5, 30, tzinfo=UTC),
             False,
-            datetime(2026, 11, 2, 1, 0, 1, tzinfo=UTC),
+            datetime(2026, 11, 2, 1, 0, 0, tzinfo=UTC),
         ),
         (
             datetime(2026, 11, 1, 6, 30, tzinfo=UTC),
             False,
-            datetime(2026, 11, 2, 1, 0, 1, tzinfo=UTC),
+            datetime(2026, 11, 2, 1, 0, 0, tzinfo=UTC),
         ),
         (
             datetime(2026, 11, 2, 1, 0, 1, tzinfo=UTC),
             True,
-            datetime(2026, 11, 2, 2, 30, 1, tzinfo=UTC),
+            datetime(2026, 11, 2, 2, 30, 0, tzinfo=UTC),
         ),
     )
 
@@ -256,8 +266,8 @@ def test_idle_loop_does_not_poll_decide_or_close(tmp_path, monkeypatch, caplog, 
         assert storage.rows("orders") == []
         assert storage.rows("ticks") == []
         assert "idle outside GFEX session" in caplog.text
-        assert "Beijing 2026-12-09T13:30:01+08:00" in caplog.text
-        assert "local 2026-12-09T01:30:01-04:00" in caplog.text
+        assert "Beijing 2026-12-09T13:30:00+08:00" in caplog.text
+        assert "local 2026-12-09T01:30:00-04:00" in caplog.text
     finally:
         storage.close()
 
@@ -276,7 +286,7 @@ def test_idle_sleep_does_not_run_past_the_next_open(tmp_path):
         executor=PaperExecutor(),
         pairs=(SPEC,),
         order_type="limit",
-        clock=lambda: _at(9, 0, 0),
+        clock=lambda: _at(8, 59, 59),
         sleeper=_sleep,
     )
     try:

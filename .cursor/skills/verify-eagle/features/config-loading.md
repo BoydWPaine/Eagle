@@ -35,7 +35,7 @@ What the harness does:
 - If the template is missing, prints `not present on this ref` for every step that opens `config.example.yaml` (the YAML parse and the config-loading check). It does not write a stand-in template.
 - If the template exists, parses it with PyYAML and prints top-level keys only. Values are never printed, because a careless example can still contain a password. A file that is present and does not parse is a failure.
 - Does not copy `config.yaml` into the evidence directory.
-- When the engine config loader is on this ref, `load_config` must accept `config.example.yaml` with both pairs in file order, and must reject four temp configs: duplicate pair name, `open_high` equal to `open_low`, non-positive lots, and a missing `contract_pairs` key. See [multi-pair.md](multi-pair.md).
+- When the engine config loader is on this ref, `load_config` must accept `config.example.yaml` with the four pairs in file order, and must reject four temp configs: duplicate pair name, `open_high` equal to `open_low`, non-positive lots, and a missing `contract_pairs` key. See [multi-pair.md](multi-pair.md).
 
 ## Gotchas
 

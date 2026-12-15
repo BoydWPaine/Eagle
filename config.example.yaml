@@ -39,12 +39,12 @@ sessions:
   timezone: "Asia/Shanghai"
   weekdays: [mon, tue, wed, thu, fri]
   sessions:
-    - start: "09:00:01"
-      end: "10:14:59"
-    - start: "10:30:01"
-      end: "11:29:59"
-    - start: "13:30:01"
-      end: "14:59:59"
+    - start: "09:00:00"
+      end: "10:15:00"
+    - start: "10:30:00"
+      end: "11:30:00"
+    - start: "13:30:00"
+      end: "15:00:00"
 
 storage:
   db_path: "eagle.sqlite3"
@@ -58,7 +58,7 @@ dashboard:
 # ratio < open_low buys the leading leg and sells the trailing leg.
 # KQ.m@... symbols are valid leg symbols. tick_size is stored and not used in pricing.
 contract_pairs:
-  - name: "lithium hydroxide / lithium carbonate"
+  - name: "Lithium(GFEX.li2706/GFEX.lc2705)"
     leading_leg:
       symbol: "GFEX.li2706"
       lots: 2
@@ -80,11 +80,37 @@ contract_pairs:
         close_today: 0.00008
         close_overnight: 0.00008
     price_ratio:
-      open_low: 0.8852
-      open_high: 0.9158
+      open_low: 0.8802
+      open_high: 0.9202
       close_target: 0.9002
       close_tolerance: 0.0002
-  - name: "gold2704 / gold2702"
+  - name: "Silicon(GFEX.ps2702/GFEX.si2702)"
+    leading_leg:
+      symbol: "GFEX.ps2702"
+      lots: 5
+      fees:
+        mode: rate
+        lot_size: 3
+        tick_size: 5
+        open: 0.0001
+        close_today: 0.00025
+        close_overnight: 0.0001
+    trailing_leg:
+      symbol: "GFEX.si2702"
+      lots: 11
+      fees:
+        mode: rate
+        lot_size: 5
+        tick_size: 5
+        open: 0.00015
+        close_today: 0.00015
+        close_overnight: 0.00015
+    price_ratio:
+      open_low: 3.5
+      open_high: 7.5
+      close_target: 5.5
+      close_tolerance: 0.001
+  - name: "Gold(SHFE.au2704/SHFE.au2702)"
     leading_leg:
       symbol: "SHFE.au2704"
       lots: 1
@@ -97,7 +123,7 @@ contract_pairs:
         close_overnight: 20
     trailing_leg:
       symbol: "SHFE.au2702"
-      lots: 2
+      lots: 1
       fees:
         mode: fixed
         lot_size: 1000
@@ -109,7 +135,7 @@ contract_pairs:
       open_low: 0.995
       open_high: 1.0075
       close_target: 1.0025
-      close_tolerance: 0.0002
+      close_tolerance: 0.0001
     # SHFE day windows plus the night session. 21:00:00-02:30:00 belongs to
     # the weekday it starts on, so Friday night runs until Saturday 02:30:00.
     sessions:
@@ -117,11 +143,52 @@ contract_pairs:
       timezone: "Asia/Shanghai"
       weekdays: [mon, tue, wed, thu, fri]
       sessions:
-        - start: "09:00:01"
-          end: "10:14:59"
-        - start: "10:30:01"
-          end: "11:29:59"
-        - start: "13:30:01"
-          end: "14:59:59"
+        - start: "09:00:00"
+          end: "10:15:00"
+        - start: "10:30:00"
+          end: "11:30:00"
+        - start: "13:30:00"
+          end: "15:00:00"
+        - start: "21:00:00"
+          end: "02:30:00"
+  - name: "Silver(SHFE.ag2704/SHFE.ag2702)"
+    leading_leg:
+      symbol: "SHFE.ag2704"
+      lots: 1
+      fees:
+        mode: rate
+        lot_size: 15
+        tick_size: 1
+        open: 0.00005
+        close_today: 0.00005
+        close_overnight: 0.00005
+    trailing_leg:
+      symbol: "SHFE.ag2702"
+      lots: 1
+      fees:
+        mode: rate
+        lot_size: 15
+        tick_size: 1
+        open: 0.00005
+        close_today: 0.00005
+        close_overnight: 0.00005
+    price_ratio:
+      open_low: 0.995
+      open_high: 1.0075
+      close_target: 1.0025
+      close_tolerance: 0.0001
+    # SHFE day windows plus the night session. 21:00:00-02:30:00 belongs to
+    # the weekday it starts on, so Friday night runs until Saturday 02:30:00.
+    sessions:
+      enforce: true
+      timezone: "Asia/Shanghai"
+      weekdays: [mon, tue, wed, thu, fri]
+      sessions:
+        - start: "09:00:00"
+          end: "10:15:00"
+        - start: "10:30:00"
+          end: "11:30:00"
+        - start: "13:30:00"
+          end: "15:00:00"
         - start: "21:00:00"
           end: "02:30:00"

@@ -230,7 +230,16 @@ def test_one_api_subscribes_to_every_leg(tmp_path):
         loaded.poll_interval_seconds,
     )
     quotes = market.poll()
-    assert subscribed == ["GFEX.li2706", "GFEX.lc2705", "SHFE.au2704", "SHFE.au2702"]
+    assert subscribed == [
+        "GFEX.li2706",
+        "GFEX.lc2705",
+        "GFEX.ps2702",
+        "GFEX.si2702",
+        "SHFE.au2704",
+        "SHFE.au2702",
+        "SHFE.ag2704",
+        "SHFE.ag2702",
+    ]
     assert set(quotes) == set(subscribed)
     assert market.api is api
 

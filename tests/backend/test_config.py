@@ -34,17 +34,25 @@ def test_example_config_loads_boyds_pairs():
     windows = [
         (window.start.isoformat(), window.end.isoformat()) for window in loaded.sessions.sessions
     ]
-    assert windows == [
-        ("09:00:01", "10:14:59"),
-        ("10:30:01", "11:29:59"),
-        ("13:30:01", "14:59:59"),
+    day = [
+        ("09:00:00", "10:15:00"),
+        ("10:30:00", "11:30:00"),
+        ("13:30:00", "15:00:00"),
     ]
+    assert windows == day
+    lithium_name = "Lithium(GFEX.li2706/GFEX.lc2705)"
+    silicon_name = "Silicon(GFEX.ps2702/GFEX.si2702)"
+    gold_name = "Gold(SHFE.au2704/SHFE.au2702)"
+    silver_name = "Silver(SHFE.ag2704/SHFE.ag2702)"
     assert [pair.name for pair in loaded.contract_pairs] == [
-        "lithium hydroxide / lithium carbonate",
-        "gold2704 / gold2702",
+        lithium_name,
+        silicon_name,
+        gold_name,
+        silver_name,
     ]
-    lithium, gold = loaded.contract_pairs
+    lithium, silicon, gold, silver = loaded.contract_pairs
     assert lithium.sessions is loaded.sessions
+    assert silicon.sessions is loaded.sessions
     assert lithium.leading_leg.symbol == "GFEX.li2706"
     assert lithium.trailing_leg.symbol == "GFEX.lc2705"
     assert lithium.leading_leg.lots == lithium.trailing_leg.lots == 2
@@ -57,14 +65,34 @@ def test_example_config_loads_boyds_pairs():
     assert lithium.trailing_leg.fees.open == 0.00008
     assert lithium.trailing_leg.fees.close_today == 0.00008
     assert lithium.trailing_leg.fees.close_overnight == 0.00008
-    assert lithium.price_ratio.open_low == 0.8852
-    assert lithium.price_ratio.open_high == 0.9158
+    assert lithium.price_ratio.open_low == 0.8802
+    assert lithium.price_ratio.open_high == 0.9202
     assert lithium.price_ratio.close_target == 0.9002
     assert lithium.price_ratio.close_tolerance == 0.0002
+    assert silicon.leading_leg.symbol == "GFEX.ps2702"
+    assert silicon.trailing_leg.symbol == "GFEX.si2702"
+    assert silicon.leading_leg.lots == 5
+    assert silicon.trailing_leg.lots == 11
+    assert silicon.leading_leg.fees.mode == "rate"
+    assert silicon.leading_leg.fees.lot_size == 3
+    assert silicon.leading_leg.fees.tick_size == 5
+    assert silicon.leading_leg.fees.open == 0.0001
+    assert silicon.leading_leg.fees.close_today == 0.00025
+    assert silicon.leading_leg.fees.close_overnight == 0.0001
+    assert silicon.trailing_leg.fees.mode == "rate"
+    assert silicon.trailing_leg.fees.lot_size == 5
+    assert silicon.trailing_leg.fees.tick_size == 5
+    assert silicon.trailing_leg.fees.open == 0.00015
+    assert silicon.trailing_leg.fees.close_today == 0.00015
+    assert silicon.trailing_leg.fees.close_overnight == 0.00015
+    assert silicon.price_ratio.open_low == 3.5
+    assert silicon.price_ratio.open_high == 7.5
+    assert silicon.price_ratio.close_target == 5.5
+    assert silicon.price_ratio.close_tolerance == 0.001
     assert gold.leading_leg.symbol == "SHFE.au2704"
     assert gold.trailing_leg.symbol == "SHFE.au2702"
     assert gold.leading_leg.lots == 1
-    assert gold.trailing_leg.lots == 2
+    assert gold.trailing_leg.lots == 1
     assert gold.leading_leg.fees.mode == "fixed"
     assert gold.leading_leg.fees.lot_size == 1000
     assert gold.leading_leg.fees.tick_size == 0.02
@@ -73,13 +101,36 @@ def test_example_config_loads_boyds_pairs():
     assert gold.price_ratio.open_low == 0.995
     assert gold.price_ratio.open_high == 1.0075
     assert gold.price_ratio.close_target == 1.0025
-    assert gold.price_ratio.close_tolerance == 0.0002
+    assert gold.price_ratio.close_tolerance == 0.0001
+    assert silver.leading_leg.symbol == "SHFE.ag2704"
+    assert silver.trailing_leg.symbol == "SHFE.ag2702"
+    assert silver.leading_leg.lots == silver.trailing_leg.lots == 1
+    assert silver.leading_leg.fees.mode == "rate"
+    assert silver.leading_leg.fees.lot_size == 15
+    assert silver.leading_leg.fees.tick_size == 1
+    assert silver.leading_leg.fees.open == 0.00005
+    assert silver.leading_leg.fees.close_today == 0.00005
+    assert silver.leading_leg.fees.close_overnight == 0.00005
+    assert silver.trailing_leg.fees == silver.leading_leg.fees
+    assert silver.price_ratio.open_low == 0.995
+    assert silver.price_ratio.open_high == 1.0075
+    assert silver.price_ratio.close_target == 1.0025
+    assert silver.price_ratio.close_tolerance == 0.0001
+    night = day + [("21:00:00", "02:30:00")]
     assert gold.sessions is not loaded.sessions
+    assert silver.sessions is not loaded.sessions
     gold_windows = [
         (window.start.isoformat(), window.end.isoformat()) for window in gold.sessions.sessions
     ]
-    assert gold_windows[-1] == ("21:00:00", "02:30:00")
+    silver_windows = [
+        (window.start.isoformat(), window.end.isoformat()) for window in silver.sessions.sessions
+    ]
+    assert gold_windows == night
+    assert silver_windows == night
     assert tuple(gold.sessions.weekdays) == ("mon", "tue", "wed", "thu", "fri")
+    assert tuple(silver.sessions.weekdays) == ("mon", "tue", "wed", "thu", "fri")
+    assert gold.sessions.enforce is True
+    assert silver.sessions.enforce is True
     again = load_contract_pairs(EXAMPLE)
     assert [pair.name for pair in again] == [pair.name for pair in loaded.contract_pairs]
 
