@@ -15,15 +15,17 @@ Default windows are Beijing time, bounds inclusive, weekdays `mon`–`fri`:
 
 | Start | End |
 | --- | --- |
-| 09:00:01 | 10:14:59 |
-| 10:30:01 | 11:29:59 |
-| 13:30:01 | 14:59:59 |
+| 09:00:00 | 10:15:00 |
+| 10:30:00 | 11:30:00 |
+| 13:30:00 | 15:00:00 |
 
-The top-level schedule has no night window. The morning break
-(`10:15:00`–`10:30:00`) and the lunch break are closed. A pair may add its
-own block. The gold pair in `config.example.yaml` adds `21:00:00`–`02:30:00`,
-owned by the weekday it starts on, so Friday night stays open through
-Saturday `02:30:00`. `sessions.enforce` defaults to true.
+The top-level schedule has no night window. These are also the day windows
+in `config.example.yaml`, so the harness report's `defaults_match` is `yes`.
+Bounds are inclusive, so `10:15:00` and `10:30:00` are open and the morning
+break is `10:15:01`–`10:29:59`. Lunch is `11:30:01`–`13:29:59`. A pair may
+add its own block. The gold and silver pairs in `config.example.yaml` add
+`21:00:00`–`02:30:00`, owned by the weekday it starts on, so Friday night
+stays open through Saturday `02:30:00`. `sessions.enforce` defaults to true.
 `--ignore-sessions` turns enforcement off for sim and backtest.
 `sessions.enforce: false` is the same switch in the file. Live mode refuses
 both and exits before `connect`.
@@ -50,7 +52,7 @@ What the harness does:
 
 - The trade-history sim is a different process. It passes `--ignore-sessions` so its ticks do not depend on the clock. This check does not.
 - If `eagle/__main__.py`, `eagle/sessions.py`, or `config.example.yaml` is missing, both steps print `not present on this ref`.
-- Otherwise it writes `<evidence>/session-idle.config.yaml` the same way as the sim config: credential fields are `blank`, `mode` is `sim`, `live_trading_confirmed` is false, and the database is `<evidence>/session-idle.sqlite3`. `sessions.enforce` is true. The windows and weekdays come from the example, including a pair that carries its own block. The report compares the top-level windows to `SessionsConfig()` defaults.
+- Otherwise it writes `<evidence>/session-idle.config.yaml` the same way as the sim config: credential fields are `blank`, `mode` is `sim`, `live_trading_confirmed` is false, and the database is `<evidence>/session-idle.sqlite3`. `sessions.enforce` is true. The windows and weekdays come from the example, including a pair that carries its own block. The report compares the top-level windows to `SessionsConfig()` defaults. Those windows match, so `defaults_match` is `yes`. That comparison is reported; it is not a pass/fail by itself.
 - It asks `eagle.sessions.is_open` and `next_open` with `datetime.now(UTC)` for every pair schedule.
   - Already outside, and the next open is at least 90 seconds away: keep the real windows. The report names Beijing time and says no hook was applied.
   - Any pair is inside a session, or a next open is closer than 90 seconds: set `sessions.weekdays` on the top-level block and on each pair block so this instant is closed for every pair. If that field is missing, replace `sessions.sessions` on those same blocks with a one-second window about three hours ahead. The report names which field moved. The 90 second margin is longer than the 15 second run, so the process cannot wake into the open before it is killed.

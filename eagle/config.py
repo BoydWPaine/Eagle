@@ -176,36 +176,57 @@ class Config:
 
 
 def _builtin_pairs() -> tuple[ContractPair, ...]:
-    """The two pairs in config.example.yaml, for a run with no config file."""
+    """The pairs in config.example.yaml, for a run with no config file."""
     lithium_fees_lead = LegFees("rate", 1, 20, 0.0001, 0.0001, 0.0001)
     lithium_fees_trail = LegFees("rate", 1, 20, 0.00008, 0.00008, 0.00008)
+    silicon_fees_lead = LegFees("rate", 3, 5, 0.0001, 0.00025, 0.0001)
+    silicon_fees_trail = LegFees("rate", 5, 5, 0.00015, 0.00015, 0.00015)
     gold_fees = LegFees("fixed", 1000, 0.02, 20, 20, 20)
+    silver_fees = LegFees("rate", 15, 1, 0.00005, 0.00005, 0.00005)
     day = SessionsConfig()
-    gold_sessions = SessionsConfig(
-        enforce=True,
-        timezone="Asia/Shanghai",
-        weekdays=("mon", "tue", "wed", "thu", "fri"),
-        sessions=(
-            SessionWindow(start="09:00:01", end="10:14:59"),
-            SessionWindow(start="10:30:01", end="11:29:59"),
-            SessionWindow(start="13:30:01", end="14:59:59"),
-            SessionWindow(start="21:00:00", end="02:30:00"),
-        ),
+    shfe_windows = (
+        SessionWindow(start="09:00:00", end="10:15:00"),
+        SessionWindow(start="10:30:00", end="11:30:00"),
+        SessionWindow(start="13:30:00", end="15:00:00"),
+        SessionWindow(start="21:00:00", end="02:30:00"),
     )
+
+    def shfe_sessions() -> SessionsConfig:
+        return SessionsConfig(
+            enforce=True,
+            timezone="Asia/Shanghai",
+            weekdays=("mon", "tue", "wed", "thu", "fri"),
+            sessions=shfe_windows,
+        )
+
     return (
         ContractPair(
-            name="lithium hydroxide / lithium carbonate",
+            name="Lithium(GFEX.li2706/GFEX.lc2705)",
             leading_leg=ContractLeg("GFEX.li2706", 2, lithium_fees_lead),
             trailing_leg=ContractLeg("GFEX.lc2705", 2, lithium_fees_trail),
-            price_ratio=PriceRatio(0.8852, 0.9158, 0.9002, 0.0002),
+            price_ratio=PriceRatio(0.8802, 0.9202, 0.9002, 0.0002),
             sessions=day,
         ),
         ContractPair(
-            name="gold2704 / gold2702",
+            name="Silicon(GFEX.ps2702/GFEX.si2702)",
+            leading_leg=ContractLeg("GFEX.ps2702", 5, silicon_fees_lead),
+            trailing_leg=ContractLeg("GFEX.si2702", 11, silicon_fees_trail),
+            price_ratio=PriceRatio(3.5, 7.5, 5.5, 0.001),
+            sessions=day,
+        ),
+        ContractPair(
+            name="Gold(SHFE.au2704/SHFE.au2702)",
             leading_leg=ContractLeg("SHFE.au2704", 1, gold_fees),
-            trailing_leg=ContractLeg("SHFE.au2702", 2, gold_fees),
-            price_ratio=PriceRatio(0.995, 1.0075, 1.0025, 0.0002),
-            sessions=gold_sessions,
+            trailing_leg=ContractLeg("SHFE.au2702", 1, gold_fees),
+            price_ratio=PriceRatio(0.995, 1.0075, 1.0025, 0.0001),
+            sessions=shfe_sessions(),
+        ),
+        ContractPair(
+            name="Silver(SHFE.ag2704/SHFE.ag2702)",
+            leading_leg=ContractLeg("SHFE.ag2704", 1, silver_fees),
+            trailing_leg=ContractLeg("SHFE.ag2702", 1, silver_fees),
+            price_ratio=PriceRatio(0.995, 1.0075, 1.0025, 0.0001),
+            sessions=shfe_sessions(),
         ),
     )
 

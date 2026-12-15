@@ -25,10 +25,19 @@ from eagle.engine import Engine, OfflineFeed
 from eagle.execution import PaperExecutor
 from eagle.storage import LEGACY_PAIR_NAME, Storage
 
-LITHIUM = "lithium hydroxide / lithium carbonate"
-GOLD = "gold2704 / gold2702"
+LITHIUM = "Lithium(GFEX.li2706/GFEX.lc2705)"
+SILICON = "Silicon(GFEX.ps2702/GFEX.si2702)"
+GOLD = "Gold(SHFE.au2704/SHFE.au2702)"
+SILVER = "Silver(SHFE.ag2704/SHFE.ag2702)"
+EXAMPLE_ORDER = (LITHIUM, SILICON, GOLD, SILVER)
+# Lithium and silicon use the top-level day schedule. Gold and silver add the night window.
+DAY_PAIRS = (LITHIUM, SILICON)
+NIGHT_PAIRS = (GOLD, SILVER)
 GOLD_LEADING_LOTS = 1
-GOLD_TRAILING_LOTS = 2
+GOLD_TRAILING_LOTS = 1
+# Pre-pair rows keep this historical name. It is eagle.storage.LEGACY_PAIR_NAME,
+# not the example file's current lithium pair name.
+LEGACY_NAME = "lithium hydroxide / lithium carbonate"
 NIGHT_WINDOW = ("21:00:00", "02:30:00")
 SH = ZoneInfo("Asia/Shanghai")
 # Friday night, and the same session after it crosses into Saturday.
@@ -156,19 +165,19 @@ def cmd_config(args: argparse.Namespace) -> None:
         emit(False, f"config.example.yaml did not load: {exc}")
         return
     names = [pair.name for pair in loaded.contract_pairs]
-    gold = loaded.contract_pairs[1] if len(loaded.contract_pairs) > 1 else None
+    gold = next((pair for pair in loaded.contract_pairs if pair.name == GOLD), None)
     lots_ok = (
         gold is not None
         and gold.leading_leg.lots == GOLD_LEADING_LOTS
         and gold.trailing_leg.lots == GOLD_TRAILING_LOTS
     )
-    order_ok = names == [LITHIUM, GOLD] and lots_ok
+    order_ok = names == list(EXAMPLE_ORDER) and lots_ok
     if order_ok:
         emit(
             True,
             "config.example.yaml contract_pairs in order: "
-            f"{LITHIUM}; {GOLD}; gold lots {GOLD_LEADING_LOTS} leading "
-            f"and {GOLD_TRAILING_LOTS} trailing",
+            + "; ".join(EXAMPLE_ORDER)
+            + f"; gold lots {GOLD_LEADING_LOTS} leading and {GOLD_TRAILING_LOTS} trailing",
         )
     else:
         emit(
@@ -264,7 +273,7 @@ def cmd_pair_rows(args: argparse.Namespace) -> None:
         emit(False, f"gold order lots: sim config did not load: {exc}")
         return
     names = [pair.name for pair in loaded.contract_pairs]
-    if names != [LITHIUM, GOLD]:
+    if names != list(EXAMPLE_ORDER):
         emit(False, f"pair tags: sim config pairs are {names}")
         emit(False, f"gold order lots: sim config pairs are {names}")
         return
@@ -308,7 +317,7 @@ def _pair_counts(conn: sqlite3.Connection) -> dict[str, str]:
     found: dict[str, str] = {}
     for table in ("ticks", "trades", "orders"):
         parts = []
-        for name in (LITHIUM, GOLD):
+        for name in EXAMPLE_ORDER:
             count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE pair = ?", (name,)).fetchone()
             parts.append(f"{name}={int(count[0])}")
         found[table] = " ".join(parts)
@@ -370,10 +379,10 @@ def _pair_tag_problems(conn: sqlite3.Connection, by_name: dict[str, object]) -> 
             )
     for table in ("ticks", "orders"):
         present = {str(row["pair"]) for row in conn.execute(f"SELECT DISTINCT pair FROM {table}")}
-        missing = [name for name in (LITHIUM, GOLD) if name not in present]
+        missing = [name for name in EXAMPLE_ORDER if name not in present]
         if missing:
             problems.append(f"{table} missing pair {missing}")
-    missing_trades = [name for name in (LITHIUM, GOLD) if name not in seen]
+    missing_trades = [name for name in EXAMPLE_ORDER if name not in seen]
     if missing_trades:
         problems.append(f"trades missing pair {missing_trades}")
     return problems
@@ -422,24 +431,27 @@ def cmd_sessions(args: argparse.Namespace) -> None:
         emit(False, f"night session after midnight: config did not load: {exc}")
         return
     names = [pair.name for pair in loaded.contract_pairs]
-    if names != [LITHIUM, GOLD]:
+    if names != list(EXAMPLE_ORDER):
         emit(False, f"night session: config pairs are {names}")
         emit(False, f"night session: config pairs are {names}")
         return
-    lithium, gold = loaded.contract_pairs
-    if not lithium.sessions.enforce or not gold.sessions.enforce:
+    by_name = {pair.name: pair for pair in loaded.contract_pairs}
+    if any(not by_name[name].sessions.enforce for name in EXAMPLE_ORDER):
         emit(False, "night session: a pair has enforcement off")
         emit(False, "night session: a pair has enforcement off")
         return
     night = f"{NIGHT_WINDOW[0]}-{NIGHT_WINDOW[1]}"
-    if NIGHT_WINDOW not in windows_of(gold):
-        emit(False, f"gold sessions are {windows_of(gold)}, missing {night}")
-        emit(False, f"gold sessions are {windows_of(gold)}, missing {night}")
-        return
-    if NIGHT_WINDOW in windows_of(lithium):
-        emit(False, "lithium schedule includes the night window, so it would not hold")
-        emit(False, "lithium schedule includes the night window, so it would not hold")
-        return
+    for name in NIGHT_PAIRS:
+        if NIGHT_WINDOW not in windows_of(by_name[name]):
+            found = windows_of(by_name[name])
+            emit(False, f"{name} sessions are {found}, missing {night}")
+            emit(False, f"{name} sessions are {found}, missing {night}")
+            return
+    for name in DAY_PAIRS:
+        if NIGHT_WINDOW in windows_of(by_name[name]):
+            emit(False, f"{name} schedule includes the night window, so it would not hold")
+            emit(False, f"{name} schedule includes the night window, so it would not hold")
+            return
     _run_night(loaded, BEFORE_MIDNIGHT, evidence / "night-before.sqlite3", repo, "before midnight")
     _run_night(loaded, AFTER_MIDNIGHT, evidence / "night-after.sqlite3", repo, "after midnight")
 
@@ -484,8 +496,8 @@ def _run_night(loaded: object, moment: datetime, db_path: Path, repo: Path, labe
     else:
         emit(
             True,
-            f"night session {label} {stamp}: {GOLD} traded inside "
-            f"{NIGHT_WINDOW[0]}-{NIGHT_WINDOW[1]}; {LITHIUM} held with no rows",
+            f"night session {label} {stamp}: {GOLD} and {SILVER} traded inside "
+            f"{NIGHT_WINDOW[0]}-{NIGHT_WINDOW[1]}; {LITHIUM} and {SILICON} held with no rows",
         )
 
 
@@ -496,9 +508,10 @@ def _night_rows(db_path: Path) -> list[str]:
         for table in ("ticks", "trades", "orders"):
             rows = conn.execute(f"SELECT pair FROM {table}").fetchall()
             pairs = [row[0] for row in rows]
-            if GOLD not in pairs:
-                problems.append(f"{table} has no {GOLD} row")
-            wrong = sorted({str(pair) for pair in pairs if pair != GOLD})
+            for name in NIGHT_PAIRS:
+                if name not in pairs:
+                    problems.append(f"{table} has no {name} row")
+            wrong = sorted({str(pair) for pair in pairs if pair not in NIGHT_PAIRS})
             if wrong:
                 problems.append(f"{table} also has {wrong}")
         return problems
@@ -511,8 +524,8 @@ def cmd_migration(args: argparse.Namespace) -> None:
     repo = Path(args.repo)
     db_path = evidence / "legacy.sqlite3"
     refuse_inside_repo(db_path, repo)
-    if LEGACY_PAIR_NAME != LITHIUM:
-        emit(False, f"legacy pair constant is {LEGACY_PAIR_NAME}, expected {LITHIUM}")
+    if LEGACY_PAIR_NAME != LEGACY_NAME:
+        emit(False, f"legacy pair constant is {LEGACY_PAIR_NAME}, expected {LEGACY_NAME}")
         emit(False, "legacy migration idempotent check did not run")
         return
     try:
@@ -533,7 +546,7 @@ def cmd_migration(args: argparse.Namespace) -> None:
     else:
         emit(
             True,
-            f"legacy migration tagged ticks, orders, and trades {LITHIUM} "
+            f"legacy migration tagged ticks, orders, and trades {LEGACY_NAME} "
             "and kept the pre-pair prices, lots, and fees",
         )
     try:
@@ -614,12 +627,12 @@ def _seed_legacy(path: Path) -> None:
 def _legacy_problems(conn: sqlite3.Connection) -> list[str]:
     problems: list[str] = []
     ticks = conn.execute("SELECT * FROM ticks").fetchall()
-    if len(ticks) != 1 or ticks[0]["pair"] != LITHIUM:
+    if len(ticks) != 1 or ticks[0]["pair"] != LEGACY_NAME:
         problems.append(f"ticks pair tags are {[row['pair'] for row in ticks]}")
     elif ticks[0]["leading_symbol"] != "KQ.m@GFEX.li" or ticks[0]["ratio"] != 0.8:
         problems.append("tick prices were not kept")
     orders = conn.execute("SELECT id, pair, leg, symbol, volume FROM orders ORDER BY id").fetchall()
-    if [row["pair"] for row in orders] != [LITHIUM, LITHIUM]:
+    if [row["pair"] for row in orders] != [LEGACY_NAME, LEGACY_NAME]:
         problems.append(f"order pair tags are {[row['pair'] for row in orders]}")
     if [row["leg"] for row in orders] != ["leading", "trailing"]:
         problems.append(f"order legs are {[row['leg'] for row in orders]}")
@@ -628,7 +641,7 @@ def _legacy_problems(conn: sqlite3.Connection) -> list[str]:
     trades = conn.execute(
         "SELECT id, pair, side, leading_lots, trailing_lots, fees, pnl FROM trades ORDER BY id"
     ).fetchall()
-    if [row["pair"] for row in trades] != [LITHIUM, LITHIUM]:
+    if [row["pair"] for row in trades] != [LEGACY_NAME, LEGACY_NAME]:
         problems.append(f"trade pair tags are {[row['pair'] for row in trades]}")
     if [row["side"] for row in trades] != ["long_leading", "short_leading"]:
         problems.append(f"trade sides are {[row['side'] for row in trades]}")

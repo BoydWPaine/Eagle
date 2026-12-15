@@ -17,9 +17,9 @@ _WEEKDAY_SET = frozenset(WEEKDAYS)
 
 # GFEX day session, Beijing time, bounds inclusive.
 _DEFAULT_WINDOWS = (
-    ("09:00:01", "10:14:59"),
-    ("10:30:01", "11:29:59"),
-    ("13:30:01", "14:59:59"),
+    ("09:00:00", "10:15:00"),
+    ("10:30:00", "11:30:00"),
+    ("13:30:00", "15:00:00"),
 )
 
 

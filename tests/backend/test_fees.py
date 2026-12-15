@@ -394,8 +394,13 @@ def test_live_mode_rebuild_keeps_pairs():
     switched = _with_mode(loaded, "live")
     assert switched.mode == "live"
     assert switched.contract_pairs == loaded.contract_pairs
-    assert switched.contract_pairs[0].leading_leg.fees.open == 0.0001
-    assert switched.contract_pairs[1].trailing_leg.fees.close_overnight == 20
+    by_name = {pair.name: pair for pair in switched.contract_pairs}
+    lithium = by_name["Lithium(GFEX.li2706/GFEX.lc2705)"]
+    silicon = by_name["Silicon(GFEX.ps2702/GFEX.si2702)"]
+    gold = by_name["Gold(SHFE.au2704/SHFE.au2702)"]
+    assert lithium.leading_leg.fees.open == 0.0001
+    assert silicon.trailing_leg.fees.close_overnight == 0.00015
+    assert gold.trailing_leg.fees.close_overnight == 20
 
 
 def _write(path: Path, leading_fees: str) -> Path:

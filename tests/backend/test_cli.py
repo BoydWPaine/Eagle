@@ -299,11 +299,24 @@ def test_config_sim_without_mode_flag_logs_every_leg(tmp_path, monkeypatch, capl
             stdout=io.StringIO(),
         )
     assert code == 0
-    assert subscribed == ["GFEX.li2706", "GFEX.lc2705", "SHFE.au2704", "SHFE.au2702"]
-    assert "pair=lithium hydroxide / lithium carbonate" in caplog.text
-    assert "pair=gold2704 / gold2702" in caplog.text
+    assert subscribed == [
+        "GFEX.li2706",
+        "GFEX.lc2705",
+        "GFEX.ps2702",
+        "GFEX.si2702",
+        "SHFE.au2704",
+        "SHFE.au2702",
+        "SHFE.ag2704",
+        "SHFE.ag2702",
+    ]
+    assert "pair=Lithium(GFEX.li2706/GFEX.lc2705)" in caplog.text
+    assert "pair=Silicon(GFEX.ps2702/GFEX.si2702)" in caplog.text
+    assert "pair=Gold(SHFE.au2704/SHFE.au2702)" in caplog.text
+    assert "pair=Silver(SHFE.ag2704/SHFE.ag2702)" in caplog.text
     assert "leading=GFEX.li2706" in caplog.text
+    assert "leading=GFEX.ps2702" in caplog.text
     assert "trailing=SHFE.au2702" in caplog.text
+    assert "trailing=SHFE.ag2702" in caplog.text
     assert "bid=" in caplog.text and "ask=" in caplog.text
 
 
