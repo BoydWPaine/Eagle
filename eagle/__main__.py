@@ -10,8 +10,9 @@ from pathlib import Path
 
 from eagle.config import Config, ConfigError, ContractPair, load_config, offline_config
 from eagle.engine import Engine, leg_symbols, run_offline_session
-from eagle.execution import TqExecutor, resolve_backend
+from eagle.execution import resolve_backend
 from eagle.market import MarketError, TqMarket, connect
+from eagle.slippage import SlippageExecutor
 from eagle.storage import Storage, StorageError
 
 logger = logging.getLogger(__name__)
@@ -164,15 +165,17 @@ def main(
         engine = Engine(
             storage=storage,
             market=market,
-            executor=TqExecutor(api),
+            executor=SlippageExecutor(api),
             pairs=config.contract_pairs,
             order_type=config.order_type,
             ignore_sessions=args.ignore_sessions,
         )
         logger.info(
-            "started backend=%s order_type=%s pairs=%s",
+            "started backend=%s order_type=%s order_wait_s=%s slippage_ticks=%s pairs=%s",
             backend,
             config.order_type,
+            engine.order_wait_s,
+            engine.slippage_ticks,
             ", ".join(pair.name for pair in config.contract_pairs),
         )
         engine.run(max_polls=args.max_polls)

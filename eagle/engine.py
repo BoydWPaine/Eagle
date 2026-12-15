@@ -11,10 +11,19 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from eagle.config import ContractPair
-from eagle.execution import FILLED, ExecutionError, OrderReport, OrderRequest, PaperExecutor
+from eagle.execution import (
+    DEFAULT_ORDER_WAIT_S,
+    DEFAULT_SLIPPAGE_TICKS,
+    FILLED,
+    ExecutionError,
+    OrderReport,
+    OrderRequest,
+    PaperExecutor,
+)
 from eagle.fees import close_fee_kind, net_pnl, pair_fees
 from eagle.market import LegQuote
 from eagle.sessions import is_open, next_open
+from eagle.slippage import SpreadLeg, SpreadPlan
 from eagle.storage import Storage, StoredPosition
 from eagle.strategy import (
     CLOSE,
@@ -50,6 +59,8 @@ class Engine:
         clock: Clock | None = None,
         sleeper: Sleeper | None = None,
         ignore_sessions: bool = False,
+        order_wait_s: float = DEFAULT_ORDER_WAIT_S,
+        slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
     ) -> None:
         if order_type not in ("market", "limit"):
             raise ExecutionError("order_type must be market or limit")
@@ -60,6 +71,8 @@ class Engine:
         self.executor = executor
         self.pairs = pairs
         self.order_type = order_type
+        self.order_wait_s = float(order_wait_s)
+        self.slippage_ticks = slippage_ticks
         self.clock = clock or (lambda: datetime.now(UTC))
         self.sleeper = sleeper or time.sleep
         self.ignore_sessions = ignore_sessions
@@ -175,27 +188,16 @@ class Engine:
         self.storage.commit()
         if decision.action == HOLD:
             return HOLD
+        runner = getattr(self.executor, "execute_spread", None)
+        if callable(runner):
+            return self._step_slippage(pair, decision, leading, trailing, ratio_float, ts, runner)
         try:
             requests = self._requests(pair, decision, leading, trailing)
         except ExecutionError as exc:
             logger.error("pair=%s %s", pair.name, exc)
             return "error"
         reports = self.executor.submit(requests)
-        for report in reports:
-            price = report.request.limit_price
-            logger.info(
-                "pair=%s order %s %s %s %s volume=%s price=%s status=%s filled=%s %s",
-                pair.name,
-                report.request.leg,
-                report.request.symbol,
-                report.request.direction,
-                report.request.offset,
-                report.request.volume,
-                "none" if price is None else f"{price:.2f}",
-                report.status,
-                report.filled_volume,
-                report.message,
-            )
+        _log_reports(pair.name, reports)
         try:
             self._persist_reports(pair, reports, ts)
             if not _fully_filled(reports):
@@ -203,7 +205,12 @@ class Engine:
                 logger.error("pair=%s legs were not all filled; position left unchanged", pair.name)
                 return "incomplete"
             self.positions[pair.name] = self._stage_trade(
-                pair, decision, leading, trailing, ratio_float, ts
+                pair,
+                decision,
+                leading.last_price,
+                trailing.last_price,
+                ratio_float,
+                ts,
             )
             self.storage.commit()
         except Exception:
@@ -253,6 +260,98 @@ class Engine:
             )
         return requests
 
+    def _step_slippage(
+        self,
+        pair: ContractPair,
+        decision: Decision,
+        leading: LegQuote,
+        trailing: LegQuote,
+        ratio: float,
+        ts: str,
+        runner: object,
+    ) -> str:
+        try:
+            plan = self._spread_plan(pair, decision, leading, trailing)
+        except ExecutionError as exc:
+            logger.error("pair=%s %s", pair.name, exc)
+            return "error"
+        result = runner(
+            plan,
+            order_wait_s=self.order_wait_s,
+            slippage_ticks=self.slippage_ticks,
+        )
+        _log_reports(pair.name, result.reports)
+        try:
+            self._persist_reports(pair, list(result.reports), ts)
+            if result.outcome == "filled":
+                if result.leading_price is None or result.trailing_price is None:
+                    raise ExecutionError("filled spread is missing a fill price")
+                self.positions[pair.name] = self._stage_trade(
+                    pair,
+                    decision,
+                    result.leading_price,
+                    result.trailing_price,
+                    ratio,
+                    ts,
+                )
+                self.storage.commit()
+                return decision.action
+            self.storage.commit()
+        except Exception:
+            self.storage.rollback()
+            raise
+        return "incomplete"
+
+    def _spread_plan(
+        self,
+        pair: ContractPair,
+        decision: Decision,
+        leading: LegQuote,
+        trailing: LegQuote,
+    ) -> SpreadPlan:
+        if decision.side is None:
+            raise ExecutionError("missing side on a trade decision")
+        position = self.positions[pair.name]
+        if decision.action == CLOSE and position is not None:
+            leading_lots = position.leading_lots
+            trailing_lots = position.trailing_lots
+        else:
+            leading_lots = pair.leading_leg.lots
+            trailing_lots = pair.trailing_leg.lots
+        quotes = {LEADING: leading, TRAILING: trailing}
+        legs: dict[str, SpreadLeg] = {}
+        for instr in leg_instructions(decision.action, decision.side, leading_lots, trailing_lots):
+            quote = quotes[instr.leg]
+            if quote.tradable_symbol.startswith("KQ."):
+                raise ExecutionError(
+                    f"{quote.symbol} has no tradable underlying yet; refusing to send the order"
+                )
+            tick = (
+                pair.leading_leg.fees.tick_size
+                if instr.leg == LEADING
+                else pair.trailing_leg.fees.tick_size
+            )
+            legs[instr.leg] = SpreadLeg(
+                role=instr.leg,
+                quote_symbol=quote.symbol,
+                order_symbol=quote.tradable_symbol,
+                direction=instr.direction,
+                offset=instr.offset,
+                volume=instr.volume,
+                tick_size=tick,
+                reference_price=quote.last_price,
+                bid=quote.bid_price,
+                ask=quote.ask_price,
+            )
+        return SpreadPlan(
+            pair=pair.name,
+            action=decision.action,
+            side=decision.side,
+            order_type=self.order_type,
+            leading=legs[LEADING],
+            trailing=legs[TRAILING],
+        )
+
     def _persist_reports(self, pair: ContractPair, reports: list[OrderReport], ts: str) -> None:
         for report in reports:
             request = report.request
@@ -280,8 +379,8 @@ class Engine:
         self,
         pair: ContractPair,
         decision: Decision,
-        leading: LegQuote,
-        trailing: LegQuote,
+        leading_price: float,
+        trailing_price: float,
         ratio: float,
         ts: str,
     ) -> StoredPosition | None:
@@ -295,8 +394,8 @@ class Engine:
                 OPEN,
                 pair.leading_leg.lots,
                 pair.trailing_leg.lots,
-                leading.last_price,
-                trailing.last_price,
+                leading_price,
+                trailing_price,
             )
             self.storage.insert_trade(
                 ts=ts,
@@ -305,8 +404,8 @@ class Engine:
                 side=decision.side,
                 leading_lots=pair.leading_leg.lots,
                 trailing_lots=pair.trailing_leg.lots,
-                leading_price=leading.last_price,
-                trailing_price=trailing.last_price,
+                leading_price=leading_price,
+                trailing_price=trailing_price,
                 ratio=ratio,
                 pnl=None,
                 fees=fees,
@@ -316,8 +415,8 @@ class Engine:
                 side=decision.side,
                 leading_lots=pair.leading_leg.lots,
                 trailing_lots=pair.trailing_leg.lots,
-                leading_price=leading.last_price,
-                trailing_price=trailing.last_price,
+                leading_price=leading_price,
+                trailing_price=trailing_price,
                 ratio=ratio,
                 ts=ts,
                 fees=fees,
@@ -331,8 +430,8 @@ class Engine:
             kind,
             position.leading_lots,
             position.trailing_lots,
-            leading.last_price,
-            trailing.last_price,
+            leading_price,
+            trailing_price,
         )
         gross = pair_pnl(
             position.side,
@@ -342,8 +441,8 @@ class Engine:
             pair.trailing_leg.fees.lot_size,
             position.leading_price,
             position.trailing_price,
-            leading.last_price,
-            trailing.last_price,
+            leading_price,
+            trailing_price,
         )
         self.storage.insert_trade(
             ts=ts,
@@ -352,8 +451,8 @@ class Engine:
             side=position.side,
             leading_lots=position.leading_lots,
             trailing_lots=position.trailing_lots,
-            leading_price=leading.last_price,
-            trailing_price=trailing.last_price,
+            leading_price=leading_price,
+            trailing_price=trailing_price,
             ratio=ratio,
             pnl=net_pnl(gross, position.fees, close_fees),
             fees=close_fees,
@@ -375,6 +474,24 @@ class Engine:
             pair.name,
             beijing.isoformat(timespec="seconds"),
             local.isoformat(timespec="seconds"),
+        )
+
+
+def _log_reports(pair_name: str, reports: list[OrderReport] | tuple[OrderReport, ...]) -> None:
+    for report in reports:
+        price = report.request.limit_price
+        logger.info(
+            "pair=%s order %s %s %s %s volume=%s price=%s status=%s filled=%s %s",
+            pair_name,
+            report.request.leg,
+            report.request.symbol,
+            report.request.direction,
+            report.request.offset,
+            report.request.volume,
+            "none" if price is None else f"{price:.2f}",
+            report.status,
+            report.filled_volume,
+            report.message,
         )
 
 

@@ -114,11 +114,11 @@ short: ((entry_h - exit_h) + (exit_c - entry_c)) * lots
 net:   gross - open fees - close fees
 ```
 
-Entry and exit prices on the trade row are the last prices that produced
-the signal. `fills` stores the execution prices separately. On the paper
-executor those two prices match. A live fill can differ. Fee amounts use
-those same trade-row prices. A limit order's bid or ask does not replace
-them. See Trading fees and Orders.
+On the paper executor, entry and exit prices are the last prices that
+produced the signal, because a paper fill is that last price. On the Tq
+path those prices are the volume-weighted fill prices. `fills` stores each
+execution print. Fee amounts use the trade-row prices. See Trading fees,
+Orders, and Slippage order flow.
 
 ## Trading fees
 
@@ -179,16 +179,24 @@ it was.
 
 ## Orders
 
-`order_type: limit` crosses the spread. Each leg is priced on its own:
+`order_type: limit` on the paper executor crosses the spread with no tick
+offset. Each leg is priced on its own:
 
 | Direction | Limit price |
 | --- | --- |
 | BUY | current `ask_price1` |
 | SELL | current `bid_price1` |
 
-If that side is missing, not a finite number, or not positive, the limit
-price is the last price and the log records a warning that names the symbol
-and the side (`BUY`/`ask` or `SELL`/`bid`).
+If that side is missing, not a finite number, or not positive, the paper
+limit is the last price and the log records a warning that names the pair,
+the symbol, and the side (`BUY`/`ask` or `SELL`/`bid`).
+
+The Tq path (`TqSim` and live) does not use that raw cross. It uses
+Slippage order flow: the same book side plus `slippage_ticks`, then retries.
+`order_wait_s` (default 2 seconds) and `slippage_ticks` (default 2) are
+parameters of `Engine` and `SlippageExecutor`. They are not config keys yet,
+and `config.example.yaml` does not list them. A later change can read them
+from config and pass the same numbers into both.
 
 `order_type: market` sends no price (`limit_price=None`). In current TqSdk
 that is `price_type=ANY`. The library rejects that form for CFFEX, SHFE,
@@ -197,25 +205,111 @@ GFEX hydroxide notice says the contract supports 市价指令. The published
 TqSdk advanced-order table does not mention GFEX; the code path above is
 what Eagle relies on. The default in `config.example.yaml` is `limit`.
 
-Sim and backtest have no live book. Those quotes use a bid 10 below the last
-price and an ask 10 above it, and a limit order uses that book. Live quotes
-use TqSdk `bid_price1` and `ask_price1`.
+Sim and backtest (`--mode sim` and `--mode backtest`) have no live book.
+Those quotes use a bid 10 below the last price and an ask 10 above it, and
+the paper limit order uses that book with no tick offset. Live quotes use
+TqSdk `bid_price1` and `ask_price1`.
 
 The order row's `price` is that limit price, or null for a market order.
 When a live fill has volume but no trade price, the stored fill uses this
-same limit price, then the last price if the order had no limit. Trade-row
-prices and fee math stay on the last prices. The paper executor fills at
-those last prices too.
+same limit price, then the last price if the order had no limit.
 
-Orders still working after 15 seconds are cancelled. If either leg is not
-fully filled, the position does not change and Eagle does not send a
-flattening order. A partial spread can be left at the broker. The log line
-is `legs were not all filled`.
+A paper `submit()` executor that leaves a leg unfilled does not change the
+position and does not flatten. The log line is `legs were not all filled`.
+The Tq slippage flow does not leave that partial spread open. See below.
 
 Restart reads the trade log and will not open a second position when the
 last trade is an unmatched open. It does not ask the broker for positions.
 A crash after TqSdk accepted an order and before the trade row was committed
 can leave a live order that this log does not know about.
+
+## Slippage order flow
+
+This is the order path for a connected TqApi (`TqSim` when the file says
+`mode: sim` and `--mode` is omitted, and live after the guard). `--mode sim`
+and `--mode backtest` stay on the paper executor: every order fills in full
+at the decision last price, and a limit is still the raw ask or bid.
+
+`Engine` and `SlippageExecutor` both take `order_wait_s` and
+`slippage_ticks`. Defaults are 2.0 seconds and 2 ticks. The engine passes
+its values into `execute_spread`, so those are the numbers a poll uses.
+`TqExecutor` uses the same 2 second default when it is constructed alone.
+Tick size is that leg's `fees.tick_size`, already stored on `LegFees`.
+
+### Limit price
+
+k is N on the first send of an open or a close. k is 2N on every retry.
+An urgent close uses 2N on every send, including the first.
+
+| Direction | Usable book | Limit |
+| --- | --- | --- |
+| BUY | ask | ask + k * tick |
+| SELL | bid | bid - k * tick |
+
+A usable price is finite and greater than 0. If the needed side is missing,
+not finite, or not positive, the limit is the last price plus the same
+offset (last + k * tick on a buy, last - k * tick on a sell). The log
+records a WARNING that names the pair, the symbol, and the side (`BUY` or
+`SELL`, and `ask` or `bid`).
+
+The first leading send, and the first close of both legs, use the poll's
+quote. Later sends call `get_quote` so the retry is priced from a fresh book.
+A market order still sends no price. The chase below still runs.
+
+### Opening
+
+Opening is one leg at a time, so a missed trailing leg does not leave the
+leading leg on.
+
+1. Send the leading leg at N ticks and wait up to `order_wait_s`.
+2. Fully filled: send the trailing leg at N ticks from a fresh book. If that
+   order is not fully filled when the wait ends, cancel it and send the
+   unfilled remainder at 2N from a fresh book. Repeat until the trailing leg
+   is filled. Each retry is logged (`slippage trailing retry`).
+3. Partly filled: cancel the remainder, log `slippage leading partial unwind`,
+   and urgently close the filled leading lots at 2N. Any remainder of that
+   close is cancelled and re-sent at 2N from a fresh book until those lots
+   are flat. Each later try is logged (`slippage urgent-close retry`).
+4. Nothing filled: cancel, log `slippage leading zero fill`, and do not
+   record a trade.
+
+### Closing and urgent closes
+
+A position close sends both legs together at N ticks. Any leg that is not
+fully filled is cancelled, and its remainder is re-sent at 2N from a fresh
+book, together with any other remainder, until both legs are flat. Each
+retry is logged (`slippage close retry`).
+
+An urgent close is the same remainder chase, except every send including
+the first is 2N ticks. It is used to flatten a leading leg that filled
+while the trailing leg was never sent.
+
+### What is stored
+
+A completed open or close writes one trade row. `leading_price` and
+`trailing_price` are the volume-weighted average of that leg's fills,
+across the first send and any retries. Fees use those prices. Close pnl
+uses those exit prices against the prices stored on the open row. `ratio`
+stays the decision ratio from the poll's last prices, not a ratio of the
+fill prices.
+
+A leading-leg unwind writes no trade row. The open attempt and the urgent
+close are orders and fills only. There is no open row for that attempt, so
+the dashboard query for the latest open after the last close returns no
+row, and `Storage.open_position` stays flat. That is the whole record. The
+schema does not change. Writing an open row without a matching close would
+leave a phantom position; writing a synthetic open plus close is
+unnecessary because the spread never existed.
+
+A leading zero fill stores the cancelled order and no trade.
+
+Paper mode is unchanged. Its fill price is the last price, so its trade-row
+prices are those last prices.
+
+### Live guard
+
+Unchanged. Real orders still require `mode: live`, `live_trading_confirmed:
+true`, and an interactive `YES`.
 
 ## Live guard
 
@@ -393,14 +487,16 @@ read. Do not reorder the columns in front of `fees`.
 | `eagle/config.py` | YAML load and validation |
 | `eagle/strategy.py` | LCE, state machine, leg orders, gross PnL. No TqSdk |
 | `eagle/fees.py` | Per-leg fees, Beijing same-day close, net PnL. No TqSdk |
-| `eagle/execution.py` | Live guard, paper fills, TqSdk orders |
+| `eagle/execution.py` | Live guard, paper fills, TqSdk order send/wait |
+| `eagle/slippage.py` | Slippage prices and the sequential open/close flow |
 | `eagle/market.py` | Tradable-symbol rule and TqSdk quotes |
 | `eagle/engine.py` | One poll wired to storage, idle outside GFEX sessions |
 | `eagle/sessions.py` | Beijing session clock (`is_open`, `next_open`) |
 | `eagle/storage.py` | The sqlite contract |
 
 Tests in `tests/backend` cover the state machine, LCE, config, the live
-guard, GFEX session hours, the schema, and a scripted market. They do not log in to TqSdk.
+guard, GFEX session hours, the schema, the slippage order flow, and a
+scripted market. They do not log in to TqSdk.
 The paper executor used there fills at the decision last price. It is not
 a second market-data source. The process started with `python -m eagle`
 always uses TqSdk for quotes and orders.
@@ -429,6 +525,9 @@ file that still has `contracts`, `lce`, top-level `lots`, or top-level
 `fees`. Those keys are unknown. `KQ.m@...` remains a valid leg symbol.
 `load_config` still pops `dashboard` and ignores it. `order_type` stays
 top-level (`market` or `limit`, default `limit`) and applies to every pair.
+`order_wait_s` and `slippage_ticks` are not config keys. `Engine` and
+`SlippageExecutor` take them as parameters (defaults 2 seconds and 2 ticks)
+until a later change wires them from config.
 
 The dashboard loads pairs with this function in `eagle/config.py`. It does
 not go through `load_config`, so it does not need `tqsdk` or `broker`.
@@ -860,7 +959,7 @@ the open row when the config lots have since changed.
 `long_leading` close is sell leading and buy trailing. `short_leading`
 close is the opposite. Offsets stay `OPEN` and `CLOSE`.
 
-Per leg, at the trade-row last price:
+Per leg, at the price stored on that trade row:
 
 ```text
 fixed: lots * fee_per_lot
@@ -888,15 +987,20 @@ short_leading:
 net: gross - open fees - close fees
 ```
 
-Entry and exit prices on the trade row are the last prices that produced
-the signal. `fills` stores execution prices. Fee amounts use the trade-row
-prices. A limit price does not replace them.
+Paper trade-row prices are the last prices that produced the signal,
+because a paper fill is that last price. On the Tq slippage path the
+trade-row prices are the volume-weighted fill prices, and fees and close
+pnl use those prices. `ratio` stays the decision ratio from last prices.
+`fills` stores each execution print. A limit price is the order row's
+price; it does not replace the trade-row price unless the fill actually
+traded there.
 
-Limit pricing is unchanged, per leg. `BUY` uses `ask_price1`. `SELL` uses
+Paper limit pricing is per leg. `BUY` uses `ask_price1`. `SELL` uses
 `bid_price1`. If that side is missing, non-finite, or not positive, the
-limit is the last price and the log warns with the pair name, the symbol,
-and the side (`BUY`/`ask` or `SELL`/`bid`). `order_type: market` sends no
-price.
+paper limit is the last price and the log warns with the pair name, the
+symbol, and the side (`BUY`/`ask` or `SELL`/`bid`). The Tq path adds
+`slippage_ticks` and follows Slippage order flow. `order_type: market`
+sends no price.
 
 Restart reads each pair's trade log and will not open a second position
 when that pair's last trade is an unmatched open. It does not ask the

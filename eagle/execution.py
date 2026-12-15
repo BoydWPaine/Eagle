@@ -21,6 +21,10 @@ LIVE = "live"
 SIM = "sim"
 LIVE_CONFIRM_TOKEN = "YES"
 
+# Defaults for the slippage flow. Config does not carry these yet.
+DEFAULT_ORDER_WAIT_S = 2.0
+DEFAULT_SLIPPAGE_TICKS = 2
+
 FILLED = "filled"
 PARTIAL = "partial"
 REJECTED = "rejected"
@@ -114,9 +118,13 @@ class PaperExecutor:
 
 
 class TqExecutor:
-    """Send queued TqSdk orders, then wait until they finish or time out."""
+    """Send queued TqSdk orders, then wait until they finish or time out.
 
-    def __init__(self, api: object, order_wait_s: float = 15.0) -> None:
+    `order_wait_s` defaults to 2 seconds. Callers that still pass the old
+    15 second wait can do so explicitly.
+    """
+
+    def __init__(self, api: object, order_wait_s: float = DEFAULT_ORDER_WAIT_S) -> None:
         self.api = api
         self.order_wait_s = order_wait_s
 
