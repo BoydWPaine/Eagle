@@ -12,16 +12,30 @@ from __future__ import annotations
 
 import logging
 import math
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 
 from eagle.config import DEFAULT_ORDER_WAIT_S, DEFAULT_SLIPPAGE_TICKS
-from eagle.execution import ExecutionError, FillReport, OrderReport, OrderRequest, TqExecutor
+from eagle.execution import (
+    REJECTED,
+    ExecutionError,
+    FillReport,
+    OrderReport,
+    OrderRequest,
+    TqExecutor,
+)
+from eagle.fees import same_trading_day
 from eagle.strategy import CLOSE, LEADING, OFFSET_CLOSE, OPEN, TRAILING
 
 logger = logging.getLogger(__name__)
 
 BUY = "BUY"
 SELL = "SELL"
+OFFSET_CLOSETODAY = "CLOSETODAY"
+_SHFE_INE = frozenset({"SHFE", "INE"})
 
 OPEN_FILLED = "slippage open filled"
 TRAILING_RETRY = "slippage trailing retry"
@@ -54,6 +68,17 @@ class SpreadPlan:
     order_type: str
     leading: SpreadLeg
     trailing: SpreadLeg
+    # Set on a close of a stored position. An urgent unwind leaves this empty
+    # because those lots were opened in the same call.
+    opened_at: str | None = None
+    decided_at: str | None = None
+
+
+@dataclass(frozen=True)
+class _Slice:
+    leg: SpreadLeg
+    offset: str
+    volume: int
 
 
 @dataclass(frozen=True)
@@ -93,7 +118,10 @@ def aggressive_limit(
         sign = -1.0
     used_fallback = book is None
     base = base_last if used_fallback else book
-    return base + sign * ticks * step, used_fallback
+    step_d = Decimal(str(step))
+    signed = Decimal(ticks) if sign > 0 else -Decimal(ticks)
+    raw = Decimal(str(base)) + signed * step_d
+    return _on_tick(raw, step_d), used_fallback
 
 
 def attempt_ticks(slippage_ticks: int, attempt: int, *, urgent: bool) -> int:
@@ -122,6 +150,46 @@ def unfilled_volume(requested: int, filled: int) -> int:
     return requested - filled
 
 
+def close_offsets(
+    symbol: str,
+    direction: str,
+    volume: int,
+    position: object | None,
+    *,
+    same_day: bool,
+) -> tuple[tuple[str, int], ...]:
+    """Split a close into `(offset, volume)` slices.
+
+    GFEX and every other exchange stay on `CLOSE`. SHFE and INE use
+    `CLOSETODAY` for lots the position still marks as today, and `CLOSE` for
+    yesterday's lots. A missing position falls back to `CLOSETODAY` when the
+    lots were opened on this Beijing date, otherwise `CLOSE`.
+    """
+    if volume <= 0:
+        return ()
+    if _exchange(symbol) not in _SHFE_INE:
+        return ((OFFSET_CLOSE, volume),)
+    buckets = _position_buckets(position, direction)
+    if buckets is None:
+        offset = OFFSET_CLOSETODAY if same_day else OFFSET_CLOSE
+        return ((offset, volume),)
+    today, history = buckets
+    today_vol = min(volume, today)
+    rest = volume - today_vol
+    history_vol = min(rest, history)
+    leftover = rest - history_vol
+    parts: list[tuple[str, int]] = []
+    if today_vol > 0:
+        parts.append((OFFSET_CLOSETODAY, today_vol))
+    close_vol = history_vol + leftover
+    if close_vol > 0:
+        parts.append((OFFSET_CLOSE, close_vol))
+    if not parts:
+        offset = OFFSET_CLOSETODAY if same_day else OFFSET_CLOSE
+        return ((offset, volume),)
+    return tuple(parts)
+
+
 def volume_weighted_price(fills: list[FillReport] | tuple[FillReport, ...]) -> float:
     total = 0
     weighted = 0.0
@@ -148,6 +216,8 @@ class SlippageExecutor:
         self.order_wait_s = float(order_wait_s)
         self.slippage_ticks = slippage_ticks
         self._sender = TqExecutor(api, order_wait_s=self.order_wait_s)
+        self._sleeper: Callable[[float], None] = time.sleep
+        self._order_wait_s = self.order_wait_s
 
     def execute_spread(
         self,
@@ -155,10 +225,13 @@ class SlippageExecutor:
         *,
         order_wait_s: float | None = None,
         slippage_ticks: int | None = None,
+        sleeper: Callable[[float], None] | None = None,
     ) -> SpreadResult:
         wait = self.order_wait_s if order_wait_s is None else float(order_wait_s)
         ticks = self.slippage_ticks if slippage_ticks is None else slippage_ticks
         self._sender.order_wait_s = wait
+        self._order_wait_s = wait
+        self._sleeper = sleeper if sleeper is not None else time.sleep
         if plan.action == OPEN:
             return self._open(plan, ticks)
         if plan.action == CLOSE:
@@ -215,10 +288,11 @@ class SlippageExecutor:
                 bid=leading.bid,
                 ask=leading.ask,
             )
-            chased = self._chase(
+            # These lots were opened in this call, so a missing broker
+            # position is same-day even when the plan has no stored open.
+            chased = self._drain(
                 plan,
-                urgent,
-                filled,
+                self._close_slices(plan, urgent, filled, same_day=True),
                 slippage_ticks,
                 refresh_first=True,
                 urgent=True,
@@ -246,39 +320,22 @@ class SlippageExecutor:
         return SpreadResult((first, *chased), "filled", leading_px, trailing_px)
 
     def _close(self, plan: SpreadPlan, slippage_ticks: int) -> SpreadResult:
-        remaining = {LEADING: plan.leading.volume, TRAILING: plan.trailing.volume}
-        reports: list[OrderReport] = []
-        attempt = 0
-        while remaining:
-            ticks = attempt_ticks(slippage_ticks, attempt, urgent=False)
-            ordered: list[tuple[SpreadLeg, int]] = []
-            if LEADING in remaining:
-                ordered.append((plan.leading, remaining[LEADING]))
-            if TRAILING in remaining:
-                ordered.append((plan.trailing, remaining[TRAILING]))
-            requests: list[OrderRequest] = []
-            for leg, volume in ordered:
-                request = self._request(
-                    plan,
-                    leg,
-                    volume,
-                    leg.direction,
-                    leg.offset,
-                    ticks,
-                    refresh=attempt > 0,
-                )
-                _log_send(plan, leg, request, ticks)
-                if attempt > 0:
-                    _log_retry(plan, CLOSE_RETRY, attempt, ticks, leg, request)
-                requests.append(request)
-            reports.extend(self._sender.submit(requests))
-            nxt: dict[str, int] = {}
-            for report in reports[-len(requests) :]:
-                left = unfilled_volume(report.request.volume, report.filled_volume)
-                if left > 0:
-                    nxt[report.request.leg] = left
-            remaining = nxt
-            attempt += 1
+        same_day = _opened_same_day(plan)
+        slices: list[_Slice] = []
+        slices.extend(
+            self._close_slices(plan, plan.leading, plan.leading.volume, same_day=same_day)
+        )
+        slices.extend(
+            self._close_slices(plan, plan.trailing, plan.trailing.volume, same_day=same_day)
+        )
+        reports = self._drain(
+            plan,
+            slices,
+            slippage_ticks,
+            refresh_first=False,
+            urgent=False,
+            retry_label=CLOSE_RETRY,
+        )
         leading_px = volume_weighted_price(_fills_for(reports, LEADING))
         trailing_px = volume_weighted_price(_fills_for(reports, TRAILING))
         logger.info(
@@ -288,7 +345,37 @@ class SlippageExecutor:
             _px(leading_px),
             _px(trailing_px),
         )
-        return SpreadResult(tuple(reports), "filled", leading_px, trailing_px)
+        return SpreadResult(reports, "filled", leading_px, trailing_px)
+
+    def _close_slices(
+        self,
+        plan: SpreadPlan,
+        leg: SpreadLeg,
+        volume: int,
+        *,
+        same_day: bool,
+    ) -> list[_Slice]:
+        if leg.offset != OFFSET_CLOSE:
+            return [_Slice(leg, leg.offset, volume)]
+        position = self._position(leg.order_symbol)
+        parts = close_offsets(
+            leg.order_symbol,
+            leg.direction,
+            volume,
+            position,
+            same_day=same_day,
+        )
+        return [_Slice(leg, offset, part) for offset, part in parts]
+
+    def _position(self, symbol: str) -> object | None:
+        getter = getattr(self.api, "get_position", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter(symbol)
+        except Exception:
+            logger.exception("pair position read failed for %s", symbol)
+            return None
 
     def _chase(
         self,
@@ -301,26 +388,72 @@ class SlippageExecutor:
         urgent: bool,
         retry_label: str,
     ) -> tuple[OrderReport, ...]:
+        return self._drain(
+            plan,
+            [_Slice(leg, leg.offset, volume)],
+            slippage_ticks,
+            refresh_first=refresh_first,
+            urgent=urgent,
+            retry_label=retry_label,
+        )
+
+    def _drain(
+        self,
+        plan: SpreadPlan,
+        slices: list[_Slice],
+        slippage_ticks: int,
+        *,
+        refresh_first: bool,
+        urgent: bool,
+        retry_label: str,
+    ) -> tuple[OrderReport, ...]:
         reports: list[OrderReport] = []
-        remaining = volume
+        pending = list(slices)
         attempt = 0
-        while remaining > 0:
+        while pending:
             ticks = attempt_ticks(slippage_ticks, attempt, urgent=urgent)
-            report = self._submit_one(
-                plan,
-                leg,
-                remaining,
-                leg.direction,
-                leg.offset,
-                ticks,
-                refresh=refresh_first or attempt > 0,
-                retry_label=retry_label if attempt > 0 else None,
-                attempt=attempt,
-            )
-            reports.append(report)
-            remaining -= min(report.filled_volume, remaining)
+            refresh = refresh_first or attempt > 0
+            requests: list[OrderRequest] = []
+            for sl in pending:
+                request = self._request(
+                    plan,
+                    sl.leg,
+                    sl.volume,
+                    sl.leg.direction,
+                    sl.offset,
+                    ticks,
+                    refresh=refresh,
+                )
+                _log_send(plan, sl.leg, request, ticks)
+                if attempt > 0:
+                    _log_retry(plan, retry_label, attempt, ticks, sl.leg, request)
+                requests.append(request)
+            batch = self._sender.submit(requests)
+            reports.extend(batch)
+            nxt: list[_Slice] = []
+            for sl, report in zip(pending, batch, strict=True):
+                left = unfilled_volume(report.request.volume, report.filled_volume)
+                if left <= 0:
+                    continue
+                nxt.append(_Slice(sl.leg, report.request.offset, left))
+                self._pause_if_rejected(plan, report)
+            pending = nxt
             attempt += 1
         return tuple(reports)
+
+    def _pause_if_rejected(self, plan: SpreadPlan, report: OrderReport) -> None:
+        if report.status != REJECTED:
+            return
+        logger.error(
+            "pair=%s slippage order rejected symbol=%s side=%s offset=%s volume=%s last_msg=%s",
+            plan.pair,
+            report.request.symbol,
+            report.request.direction,
+            report.request.offset,
+            report.request.volume,
+            report.message,
+        )
+        self._sleeper(self._order_wait_s)
 
     def _submit_one(
         self,
@@ -468,6 +601,56 @@ def _log_retry(
 
 def _px(price: float) -> str:
     return format(price, ".10g")
+
+
+def _on_tick(value: Decimal, step: Decimal) -> float:
+    units = (value / step).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+    return float(units * step)
+
+
+def _exchange(symbol: str) -> str:
+    text = symbol.strip()
+    if "@" in text:
+        text = text.split("@", 1)[1]
+    return text.split(".", 1)[0].upper()
+
+
+def _position_buckets(position: object | None, direction: str) -> tuple[int, int] | None:
+    """Today and history lots for the side this close reduces, or None."""
+    if position is None:
+        return None
+    if direction == SELL:
+        today_name, history_name = "pos_long_today", "pos_long_his"
+    elif direction == BUY:
+        today_name, history_name = "pos_short_today", "pos_short_his"
+    else:
+        return None
+    today = _lot_count(getattr(position, today_name, None))
+    history = _lot_count(getattr(position, history_name, None))
+    if today is None or history is None:
+        return None
+    if today + history <= 0:
+        return None
+    return today, history
+
+
+def _lot_count(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value < 0:
+        return None
+    return int(value)
+
+
+def _opened_same_day(plan: SpreadPlan) -> bool:
+    if not plan.opened_at or not plan.decided_at:
+        return True
+    return same_trading_day(
+        datetime.fromisoformat(plan.opened_at),
+        datetime.fromisoformat(plan.decided_at),
+    )
 
 
 def _usable(value: object) -> float | None:

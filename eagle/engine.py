@@ -263,7 +263,7 @@ class Engine:
         runner: object,
     ) -> str:
         try:
-            plan = self._spread_plan(pair, decision, leading, trailing)
+            plan = self._spread_plan(pair, decision, leading, trailing, ts)
         except ExecutionError as exc:
             logger.error("pair=%s %s", pair.name, exc)
             return "error"
@@ -271,6 +271,7 @@ class Engine:
             plan,
             order_wait_s=self.order_wait_s,
             slippage_ticks=self.slippage_ticks,
+            sleeper=self.sleeper,
         )
         _log_reports(pair.name, result.reports)
         try:
@@ -300,6 +301,7 @@ class Engine:
         decision: Decision,
         leading: LegQuote,
         trailing: LegQuote,
+        ts: str,
     ) -> SpreadPlan:
         if decision.side is None:
             raise ExecutionError("missing side on a trade decision")
@@ -335,6 +337,9 @@ class Engine:
                 bid=quote.bid_price,
                 ask=quote.ask_price,
             )
+        opened_at = None
+        if decision.action == CLOSE and position is not None:
+            opened_at = position.ts
         return SpreadPlan(
             pair=pair.name,
             action=decision.action,
@@ -342,6 +347,8 @@ class Engine:
             order_type=self.order_type,
             leading=legs[LEADING],
             trailing=legs[TRAILING],
+            opened_at=opened_at,
+            decided_at=ts,
         )
 
     def _persist_reports(self, pair: ContractPair, reports: list[OrderReport], ts: str) -> None:

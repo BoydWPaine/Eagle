@@ -102,8 +102,9 @@ thing. The close uses the lots that were opened, even if `lots` in the
 config has since changed.
 
 `long_hydroxide` close is sell hydroxide and buy carbonate. `short_hydroxide`
-close is the opposite. Offsets are `OPEN` and `CLOSE`. GFEX does not use
-`CLOSETODAY`.
+close is the opposite. The paper path sends `OPEN` and `CLOSE`. GFEX stays
+on `CLOSE`. SHFE and INE on the Tq path use `CLOSETODAY` for today's lots.
+See Slippage order flow.
 
 Open trade PnL is null. Close PnL stored on the row is net of fees.
 Gross spread PnL, in CNY and with no slippage, is:
@@ -245,14 +246,16 @@ An urgent close uses 2N on every send, including the first.
 
 | Direction | Usable book | Limit |
 | --- | --- | --- |
-| BUY | ask | ask + k * tick |
-| SELL | bid | bid - k * tick |
+| BUY | ask | ask + k * tick, snapped to the tick |
+| SELL | bid | bid - k * tick, snapped to the tick |
 
-A usable price is finite and greater than 0. If the needed side is missing,
+The sum is rounded to the nearest multiple of that leg's `tick_size` before
+the order is sent, so a 0.02 tick does not keep binary float noise. A
+usable price is finite and greater than 0. If the needed side is missing,
 not finite, or not positive, the limit is the last price plus the same
-offset (last + k * tick on a buy, last - k * tick on a sell). The log
-records a WARNING that names the pair, the symbol, and the side (`BUY` or
-`SELL`, and `ask` or `bid`).
+offset (last + k * tick on a buy, last - k * tick on a sell), then snapped
+the same way. The log records a WARNING that names the pair, the symbol,
+and the side (`BUY` or `SELL`, and `ask` or `bid`).
 
 The first leading send, and the first close of both legs, use the poll's
 quote. Later sends call `get_quote` so the retry is priced from a fresh book.
@@ -272,6 +275,14 @@ leading leg on.
    and urgently close the filled leading lots at 2N. Any remainder of that
    close is cancelled and re-sent at 2N from a fresh book until those lots
    are flat. Each later try is logged (`slippage urgent-close retry`).
+
+A report whose status is `rejected` (the send never left, or the exchange
+finished it with no fill: margin, price limit, closed market, bad offset)
+does not spin. The chase logs an ERROR that includes the order's `last_msg`,
+then waits `order_wait_s` before the next try. The wait uses the engine's
+sleeper, so a test can record it without sleeping. The chase still repeats
+until the remainder is filled. A partial fill already waited inside the
+order timeout, so it is not paused again.
 4. Nothing filled: cancel, log `slippage leading zero fill`, and do not
    record a trade.
 
@@ -284,7 +295,28 @@ retry is logged (`slippage close retry`).
 
 An urgent close is the same remainder chase, except every send including
 the first is 2N ticks. It is used to flatten a leading leg that filled
-while the trailing leg was never sent.
+while the trailing leg was never sent. That unwind is always same-day.
+
+### Close offset
+
+GFEX, and every exchange other than SHFE and INE, sends `CLOSE`. The paper
+executor does too.
+
+SHFE and INE cannot close today's lots with `CLOSE`. For those symbols each
+close, including an urgent close and every retry of a remainder, is split
+from `api.get_position(symbol)`:
+
+| Close side | Today | Yesterday |
+| --- | --- | --- |
+| SELL (closing a long) | `pos_long_today` as `CLOSETODAY` | `pos_long_his` as `CLOSE` |
+| BUY (closing a short) | `pos_short_today` as `CLOSETODAY` | `pos_short_his` as `CLOSE` |
+
+Only the volume being closed is split. Today's lots are sent first. A
+missing position, a failed read, or a position with no lots on that side
+falls back to one offset: `CLOSETODAY` when the lots were opened on this
+Beijing date, otherwise `CLOSE`. An urgent unwind has no stored open yet, so
+that fallback is `CLOSETODAY`. A retry keeps the offset of the order it is
+replacing. It does not read the position again.
 
 ### What is stored
 
@@ -961,7 +993,9 @@ share a position. The close uses `leading_lots` and `trailing_lots` from
 the open row when the config lots have since changed.
 
 `long_leading` close is sell leading and buy trailing. `short_leading`
-close is the opposite. Offsets stay `OPEN` and `CLOSE`.
+close is the opposite. The paper path sends `OPEN` and `CLOSE`. On the Tq
+path GFEX stays on `CLOSE`. SHFE and INE split `CLOSETODAY` and `CLOSE` as
+described in Slippage order flow.
 
 Per leg, at the price stored on that trade row:
 

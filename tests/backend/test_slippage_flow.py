@@ -27,6 +27,7 @@ from eagle.slippage import (
     SlippageExecutor,
     aggressive_limit,
     attempt_ticks,
+    close_offsets,
     opening_action,
     volume_weighted_price,
 )
@@ -116,6 +117,8 @@ class Script:
     bid: float | None = None
     ask: float | None = None
     last: float | None = None
+    reject: bool = False
+    last_msg: str = ""
 
 
 class FakeOrder:
@@ -134,6 +137,11 @@ class FakeOrder:
             return
         self._applied = True
         volume = int(self.kwargs["volume"])
+        if self._script.reject:
+            self.volume_left = volume
+            self.status = "FINISHED"
+            self.last_msg = self._script.last_msg
+            return
         filled = min(max(self._script.volume, 0), volume)
         self.volume_left = volume - filled
         if filled >= volume:
@@ -154,9 +162,15 @@ class FakeOrder:
 class FakeApi:
     """TqApi stand-in: scripted fills, and a book that updates after each wait."""
 
-    def __init__(self, quotes: dict[str, FakeQuote], steps: list[Script]) -> None:
+    def __init__(
+        self,
+        quotes: dict[str, FakeQuote],
+        steps: list[Script],
+        positions: dict[str, object] | None = None,
+    ) -> None:
         self.quotes = quotes
         self.steps = steps
+        self.positions = {} if positions is None else positions
         self.sent: list[dict] = []
         self.sent_batch: list[int] = []
         self.cancelled: list[FakeOrder] = []
@@ -190,6 +204,9 @@ class FakeApi:
 
     def get_trade(self) -> dict:
         return {}
+
+    def get_position(self, symbol: str) -> object | None:
+        return self.positions.get(symbol)
 
 
 def _quotes(
@@ -244,14 +261,18 @@ def _close_quotes(spec: ContractPair) -> dict[str, LegQuote]:
     )
 
 
-def _api(steps: list[Script]) -> FakeApi:
-    return FakeApi(
-        {
-            LEAD: FakeQuote(bid=100, ask=1, last=1),
-            TRAIL: FakeQuote(bid=500, ask=50, last=500),
-        },
-        steps,
-    )
+def _api(
+    steps: list[Script],
+    symbols: tuple[str, ...] = (LEAD, TRAIL),
+    positions: dict[str, object] | None = None,
+) -> FakeApi:
+    quotes: dict[str, FakeQuote] = {}
+    for index, symbol in enumerate(symbols):
+        if index == 0:
+            quotes[symbol] = FakeQuote(bid=100, ask=1, last=1)
+        else:
+            quotes[symbol] = FakeQuote(bid=500, ask=50, last=500)
+    return FakeApi(quotes, steps, positions)
 
 
 def _start(
@@ -262,11 +283,22 @@ def _start(
     order_type: str = "limit",
     order_wait_s: float = DEFAULT_ORDER_WAIT_S,
     slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+    positions: dict[str, object] | None = None,
+    clock: object | None = None,
+    seed: object | None = None,
 ) -> SimpleNamespace:
     spec = make_pair() if spec is None else spec
     tmp_path.mkdir(parents=True, exist_ok=True)
     storage = Storage(tmp_path / "eagle.sqlite3")
-    api = _api(steps)
+    if seed is not None:
+        seed(storage, spec)
+        storage.commit()
+    api = _api(steps, (spec.leading_leg.symbol, spec.trailing_leg.symbol), positions)
+    sleeps: list[float] = []
+
+    def _record(seconds: float) -> None:
+        sleeps.append(seconds)
+
     # Deliberately different from the engine so a test can see the engine's
     # numbers win when it calls execute_spread.
     executor = SlippageExecutor(api, order_wait_s=9.0, slippage_ticks=0)
@@ -277,14 +309,22 @@ def _start(
             executor=executor,
             pairs=(spec,),
             order_type=order_type,
-            clock=lambda: WHEN,
+            clock=clock if clock is not None else (lambda: WHEN),
+            sleeper=_record,
             order_wait_s=order_wait_s,
             slippage_ticks=slippage_ticks,
         )
     except Exception:
         storage.close()
         raise
-    return SimpleNamespace(storage=storage, api=api, spec=spec, engine=engine, executor=executor)
+    return SimpleNamespace(
+        storage=storage,
+        api=api,
+        spec=spec,
+        engine=engine,
+        executor=executor,
+        sleeps=sleeps,
+    )
 
 
 def _finish(run: SimpleNamespace) -> None:
@@ -301,6 +341,11 @@ def _finish(run: SimpleNamespace) -> None:
         ("SELL", 0, 110, 50, 1, 0, 50, True),
         ("BUY", 90, -1, 10, 1, 3, 13, True),
         ("BUY", 90, None, 10, 1, 3, 13, True),
+        ("BUY", 800, 803.94, 800, 0.02, 2, 803.98, False),
+        ("SELL", 803.98, 804, 800, 0.02, 2, 803.94, False),
+        ("BUY", 90, 100, 80, 5, 2, 110, False),
+        ("SELL", 100, 110, 80, 5, 1, 95, False),
+        ("BUY", 90, 103, 80, 5, 0, 105, False),
     ],
 )
 def test_aggressive_limit_uses_each_legs_tick_and_falls_back(
@@ -700,6 +745,218 @@ def test_unwind_leaves_no_phantom_position(tmp_path):
         _finish(run)
 
 
+class _Pos:
+    def __init__(
+        self,
+        long_today: int = 0,
+        long_his: int = 0,
+        short_today: int = 0,
+        short_his: int = 0,
+    ) -> None:
+        self.pos_long_today = long_today
+        self.pos_long_his = long_his
+        self.pos_short_today = short_today
+        self.pos_short_his = short_his
+
+
+def test_limit_snaps_onto_the_tick_grid():
+    buy, fallback = aggressive_limit("BUY", 800.0, 803.94, 800.0, 0.02, 2)
+    assert fallback is False
+    assert buy == 803.98
+    sell, _ = aggressive_limit("SELL", 100.0, 110.0, 80.0, 5, 1)
+    assert sell == 95
+    nearest, _ = aggressive_limit("BUY", 90.0, 103.0, 80.0, 5, 0)
+    assert nearest == 105
+
+
+def test_close_offsets_split_shfe_and_ine_and_leave_gfex_alone():
+    assert close_offsets("GFEX.lc2705", "SELL", 2, None, same_day=True) == (("CLOSE", 2),)
+    assert close_offsets("INE.sc2601", "BUY", 2, None, same_day=True) == (("CLOSETODAY", 2),)
+    assert close_offsets("SHFE.au2704", "SELL", 2, None, same_day=False) == (("CLOSE", 2),)
+    mixed = _Pos(long_today=1, long_his=1)
+    assert close_offsets("SHFE.au2704", "SELL", 2, mixed, same_day=False) == (
+        ("CLOSETODAY", 1),
+        ("CLOSE", 1),
+    )
+    today = _Pos(short_today=2, short_his=5)
+    assert close_offsets("SHFE.au2702", "BUY", 2, today, same_day=True) == (("CLOSETODAY", 2),)
+
+
+def _shfe(lots: int = 2) -> ContractPair:
+    base = make_pair(leading_lots=lots, trailing_lots=lots)
+    return ContractPair(
+        name="Gold(SHFE.au2704/SHFE.au2702)",
+        leading_leg=leg(
+            "SHFE.au2704",
+            lots,
+            mode="rate",
+            lot_size=1,
+            tick_size=1,
+            open_fee=FEE,
+            close_today=FEE,
+            close_overnight=FEE,
+        ),
+        trailing_leg=leg(
+            "SHFE.au2702",
+            lots,
+            mode="rate",
+            lot_size=1,
+            tick_size=1,
+            open_fee=FEE,
+            close_today=FEE,
+            close_overnight=FEE,
+        ),
+        price_ratio=base.price_ratio,
+        sessions=base.sessions,
+    )
+
+
+def _seed_yesterday(storage: Storage, spec: ContractPair) -> None:
+    storage.insert_trade(
+        "2026-12-07T02:00:00+00:00",
+        spec.name,
+        "open",
+        "long_leading",
+        spec.leading_leg.lots,
+        spec.trailing_leg.lots,
+        100.0,
+        200.0,
+        0.5,
+        None,
+        0.0,
+    )
+
+
+def scenario_rejected_then_filled(tmp_path: Path) -> SimpleNamespace:
+    spec = make_pair()
+    run = _start(
+        tmp_path,
+        [
+            Script(2, 1010),
+            Script(3, 490),
+            Script(2, 770),
+            Script(0, 0, reject=True, last_msg="资金不足"),
+            Script(0, 0, reject=True, last_msg="资金不足"),
+            Script(3, 710),
+        ],
+        spec,
+    )
+    try:
+        assert run.engine.step(_open_quotes(spec))[spec.name] == "open"
+        assert run.engine.step(_close_quotes(spec))[spec.name] == "close"
+    except Exception:
+        _finish(run)
+        raise
+    return run
+
+
+def test_rejected_order_waits_before_the_next_try(tmp_path, caplog):
+    with caplog.at_level(logging.ERROR, logger="eagle.slippage"):
+        run = scenario_rejected_then_filled(tmp_path)
+    try:
+        assert run.sleeps == [2.0, 2.0]
+        assert run.storage.open_position(NAME) is None
+        assert run.engine.position_for(NAME) is None
+        assert run.api.steps == []
+        errors = [
+            record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR
+        ]
+        assert len(errors) == 2
+        assert all("last_msg=资金不足" in message for message in errors)
+        assert all("slippage order rejected" in message for message in errors)
+    finally:
+        _finish(run)
+
+
+def scenario_shfe_unwind(tmp_path: Path) -> SimpleNamespace:
+    spec = _shfe(lots=2)
+    run = _start(
+        tmp_path,
+        [Script(1, 1010), Script(1, 860)],
+        spec,
+        positions={"SHFE.au2704": _Pos(long_today=1, long_his=9)},
+    )
+    try:
+        assert run.engine.step(_open_quotes(spec))[spec.name] == "incomplete"
+    except Exception:
+        _finish(run)
+        raise
+    return run
+
+
+def test_shfe_same_day_unwind_uses_closetoday(tmp_path):
+    run = scenario_shfe_unwind(tmp_path)
+    try:
+        orders = run.storage.rows("orders")
+        assert [(row["offset"], row["volume"], row["direction"]) for row in orders] == [
+            ("OPEN", 2, "BUY"),
+            ("CLOSETODAY", 1, "SELL"),
+        ]
+        assert run.storage.open_position(run.spec.name) is None
+    finally:
+        _finish(run)
+
+
+def test_shfe_overnight_close_uses_close_and_can_split(tmp_path):
+    spec = _shfe(lots=2)
+    pure = _start(
+        tmp_path / "pure",
+        [Script(2, 770), Script(2, 710)],
+        spec,
+        positions={
+            "SHFE.au2704": _Pos(long_today=0, long_his=2),
+            "SHFE.au2702": _Pos(short_today=0, short_his=2),
+        },
+        seed=_seed_yesterday,
+    )
+    try:
+        assert pure.engine.step(_close_quotes(spec))[spec.name] == "close"
+        pure_orders = [
+            (row["leg"], row["offset"], row["volume"]) for row in pure.storage.rows("orders")
+        ]
+        assert pure_orders == [
+            ("leading", "CLOSE", 2),
+            ("trailing", "CLOSE", 2),
+        ]
+        assert pure.storage.open_position(spec.name) is None
+    finally:
+        _finish(pure)
+
+    mixed = _start(
+        tmp_path / "mixed",
+        [Script(1, 770), Script(1, 771), Script(1, 710), Script(1, 711)],
+        spec,
+        positions={
+            "SHFE.au2704": _Pos(long_today=1, long_his=1),
+            "SHFE.au2702": _Pos(short_today=1, short_his=1),
+        },
+        seed=_seed_yesterday,
+    )
+    try:
+        assert mixed.engine.step(_close_quotes(spec))[spec.name] == "close"
+        assert [
+            (row["leg"], row["offset"], row["volume"]) for row in mixed.storage.rows("orders")
+        ] == [
+            ("leading", "CLOSETODAY", 1),
+            ("leading", "CLOSE", 1),
+            ("trailing", "CLOSETODAY", 1),
+            ("trailing", "CLOSE", 1),
+        ]
+        assert mixed.storage.open_position(spec.name) is None
+    finally:
+        _finish(mixed)
+
+
+def test_gfex_close_stays_on_close(tmp_path):
+    run = scenario_close(tmp_path)
+    try:
+        assert {row["offset"] for row in run.storage.rows("orders") if row["offset"] != "OPEN"} == {
+            "CLOSE"
+        }
+    finally:
+        _finish(run)
+
+
 def demo_events() -> None:
     """Run every logged event against the fake api. Used for the proof excerpt."""
     events = (
@@ -709,6 +966,8 @@ def demo_events() -> None:
         ("leading zero fill", scenario_zero),
         ("urgent-close retry", scenario_urgent),
         ("close retry", scenario_close),
+        ("rejected then filled", scenario_rejected_then_filled),
+        ("SHFE same-day unwind", scenario_shfe_unwind),
     )
     demo = logging.getLogger("eagle.slippage.demo")
     with tempfile.TemporaryDirectory() as tmp:
@@ -730,5 +989,8 @@ def test_event_log_covers_each_slippage_event(caplog):
         LEADING_ZERO,
         URGENT_RETRY,
         CLOSE_RETRY,
+        "slippage order rejected",
+        "last_msg=资金不足",
+        "CLOSETODAY",
     ):
         assert phrase in text
