@@ -26,6 +26,12 @@ live_trading_confirmed: false
 # market sends no price. One order type covers every pair.
 order_type: limit
 
+# Seconds to wait for one order before cancelling what is still working.
+order_wait_s: 2
+
+# Ticks through the book on the first send. A retry uses twice this many.
+slippage_ticks: 2
+
 market:
   poll_interval_seconds: 4
 

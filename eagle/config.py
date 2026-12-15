@@ -13,6 +13,8 @@ from eagle.sessions import SessionsConfig, SessionWindow
 
 MODES = ("sim", "live")
 ORDER_TYPES = ("market", "limit")
+DEFAULT_ORDER_WAIT_S = 2.0
+DEFAULT_SLIPPAGE_TICKS = 2
 _PLACEHOLDER_MARKERS = ("YOUR_", "CHANGEME", "PLACEHOLDER")
 
 
@@ -170,6 +172,8 @@ class Config:
     live_trading_confirmed: bool
     poll_interval_seconds: float
     order_type: str
+    order_wait_s: float
+    slippage_ticks: int
     db_path: str
     sessions: SessionsConfig
     contract_pairs: tuple[ContractPair, ...]
@@ -244,6 +248,8 @@ def offline_config() -> Config:
         live_trading_confirmed=False,
         poll_interval_seconds=4,
         order_type="limit",
+        order_wait_s=DEFAULT_ORDER_WAIT_S,
+        slippage_ticks=DEFAULT_SLIPPAGE_TICKS,
         db_path="data/eagle.sqlite3",
         sessions=sessions,
         contract_pairs=_builtin_pairs(),
@@ -256,6 +262,8 @@ _ENGINE_KEYS = {
     "mode",
     "live_trading_confirmed",
     "order_type",
+    "order_wait_s",
+    "slippage_ticks",
     "market",
     "sessions",
     "storage",
@@ -302,6 +310,18 @@ def load_config(path: str | Path) -> Config:
     order_type = _choice(
         _optional(data, "order_type", "limit", "order_type"), "order_type", ORDER_TYPES
     )
+    order_wait_s = _number(
+        _optional(data, "order_wait_s", DEFAULT_ORDER_WAIT_S, "order_wait_s"),
+        "order_wait_s",
+    )
+    if order_wait_s <= 0:
+        raise ConfigError("order_wait_s must be greater than 0")
+    slippage_ticks = _integer(
+        _optional(data, "slippage_ticks", DEFAULT_SLIPPAGE_TICKS, "slippage_ticks"),
+        "slippage_ticks",
+    )
+    if slippage_ticks < 0:
+        raise ConfigError("slippage_ticks must be >= 0")
     storage = _require_mapping(
         _require_key(data, "storage", "config"),
         "storage",
@@ -317,6 +337,8 @@ def load_config(path: str | Path) -> Config:
         live_trading_confirmed=confirmed,
         poll_interval_seconds=poll_interval_seconds,
         order_type=order_type,
+        order_wait_s=order_wait_s,
+        slippage_ticks=slippage_ticks,
         db_path=db_path,
         sessions=top_sessions,
         contract_pairs=pairs,
