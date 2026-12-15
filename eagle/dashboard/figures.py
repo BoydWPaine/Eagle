@@ -2,12 +2,13 @@
 
 Charts take frames from the data layer. They do not open the database.
 Points are placed at sequential indexes so a closed session does not leave
-an empty stretch on the axis. Hover times are formatted here, in Python,
-and passed through as text.
+an empty stretch on the axis. Hover times and leg prices are formatted here,
+in Python, and passed through as text.
 """
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 
 import pandas as pd
@@ -22,7 +23,10 @@ _MARKERS = (
     ("close", None, "close", "x", "black"),
 )
 
-_HOVER_TEMPLATE = "%{customdata}<br>%{y}<extra></extra>"
+# Time, ratio (y, six decimals), leading leg, trailing leg.
+_LINE_HOVER = "%{customdata[0]}<br>%{y}<br>%{customdata[1]}<br>%{customdata[2]}<extra></extra>"
+_MARKER_HOVER = "%{customdata}<br>%{y}<extra></extra>"
+_MISSING_PRICE = "—"
 
 
 def format_threshold(value: float) -> str:
@@ -32,6 +36,20 @@ def format_threshold(value: float) -> str:
     The chart still draws the line at the raw value.
     """
     return f"{value:.4f}"
+
+
+def format_leg_price(symbol: object, price: object) -> str:
+    """One hover line: the leg symbol and its price.
+
+    The price uses thousands separators and two decimal places, the same
+    shape as the status panel (``72,800.00``). A missing price is an em
+    dash, never ``nan``.
+    """
+    name = _symbol_text(symbol)
+    amount = _price_text(price)
+    if name:
+        return f"{name} {amount}"
+    return amount
 
 
 def ratio_figure(
@@ -54,7 +72,7 @@ def ratio_figure(
             line={"color": "#9467bd", "width": 2},
             connectgaps=True,
             customdata=labels,
-            hovertemplate=_HOVER_TEMPLATE,
+            hovertemplate=_LINE_HOVER,
         )
     )
     _add_trade_markers(fig, ticks, trades)
@@ -104,13 +122,62 @@ def ratio_figure(
     return fig
 
 
-def _point_columns(ticks: pd.DataFrame) -> tuple[list[int], list[object], list[str]]:
+def _point_columns(ticks: pd.DataFrame) -> tuple[list[int], list[object], list[list[str]]]:
     if ticks.empty:
         return [], [], []
-    xs = list(range(len(ticks)))
+    count = len(ticks)
+    xs = list(range(count))
     ys = ticks["ratio"].tolist()
-    labels = [format_beijing(ts) for ts in ticks["ts"].tolist()]
+    times = [format_beijing(ts) for ts in ticks["ts"].tolist()]
+    leading = _values(ticks, "leading_symbol")
+    leading_px = _values(ticks, "leading_price")
+    trailing = _values(ticks, "trailing_symbol")
+    trailing_px = _values(ticks, "trailing_price")
+    labels = [
+        [
+            times[index],
+            format_leg_price(leading[index], leading_px[index]),
+            format_leg_price(trailing[index], trailing_px[index]),
+        ]
+        for index in range(count)
+    ]
     return xs, ys, labels
+
+
+def _values(frame: pd.DataFrame, column: str) -> list[object]:
+    if column not in frame.columns:
+        return [None] * len(frame)
+    return frame[column].tolist()
+
+
+def _symbol_text(value: object) -> str:
+    if _missing(value):
+        return ""
+    text = str(value).strip()
+    if not text or text.lower() == "nan":
+        return ""
+    return text
+
+
+def _price_text(value: object) -> str:
+    if _missing(value):
+        return _MISSING_PRICE
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return _MISSING_PRICE
+    if not math.isfinite(number):
+        return _MISSING_PRICE
+    return f"{number:,.2f}"
+
+
+def _missing(value: object) -> bool:
+    if value is None:
+        return True
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
 
 
 def _index_by_instant(ticks: pd.DataFrame) -> dict[datetime, int]:
@@ -158,6 +225,6 @@ def _add_trade_markers(fig: go.Figure, ticks: pd.DataFrame, trades: pd.DataFrame
                     "line": {"width": 1, "color": color},
                 },
                 customdata=labels,
-                hovertemplate=_HOVER_TEMPLATE,
+                hovertemplate=_MARKER_HOVER,
             )
         )

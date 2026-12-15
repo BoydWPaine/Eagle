@@ -18,6 +18,7 @@ from eagle.dashboard.data import (
 )
 from eagle.dashboard.figures import format_threshold
 from eagle.dashboard.seed import GOLD_PAIR, LITHIUM_PAIR
+from eagle.dashboard.time import format_beijing
 from eagle.sessions import SessionsConfig
 
 FIXTURE_CONFIG = (
@@ -112,6 +113,37 @@ def test_each_tab_is_filtered_to_its_pair() -> None:
         assert other not in {row["pair"] for row in table.data}
         caption = " ".join(_strings(tab))
         assert f"open_low {format_threshold(pair.price_ratio.open_low)}" in caption
+
+
+def test_each_tab_hover_shows_that_pairs_leg_prices() -> None:
+    config = load_config(FIXTURE_CONFIG)
+    app = create_app(config, now=_MONDAY_MORNING)
+    tabs = _tab_list(app)
+    template = "%{customdata[0]}<br>%{y}<br>%{customdata[1]}<br>%{customdata[2]}<extra></extra>"
+    for tab, pair in zip(tabs, config.pairs, strict=True):
+        ticks = load_ticks(config.db_path, pair.name)
+        other = next(item for item in config.pairs if item.name != pair.name)
+        figure = _figure(_find(tab, {"type": "ratio-chart", "pair": pair.name}))
+        line = next(trace for trace in figure.data if trace.mode == "lines")
+        assert line.hovertemplate == template
+        assert "%{x}" not in line.hovertemplate
+        assert figure.layout.yaxis.hoverformat == ".6f"
+        assert list(line.y) == ticks["ratio"].tolist()
+        rows = _hover_rows(line)
+        assert len(rows) == len(ticks)
+        assert rows
+        for row, tick in zip(rows, ticks.itertuples(index=False), strict=True):
+            assert row[0] == format_beijing(tick.ts)
+            assert row[1] == f"{tick.leading_symbol} {float(tick.leading_price):,.2f}"
+            assert row[2] == f"{tick.trailing_symbol} {float(tick.trailing_price):,.2f}"
+            assert tick.leading_symbol == pair.leading_leg.symbol
+            assert tick.trailing_symbol == pair.trailing_leg.symbol
+            assert "nan" not in " ".join(row).lower()
+        blob = " ".join(" ".join(row) for row in rows)
+        assert pair.leading_leg.symbol in blob
+        assert pair.trailing_leg.symbol in blob
+        assert other.leading_leg.symbol not in blob
+        assert other.trailing_leg.symbol not in blob
 
 
 def test_tab_position_and_session_follow_the_pair() -> None:
@@ -221,6 +253,14 @@ def _tab_list(app):
 
 def _status(tab, pair_name: str) -> str:
     return " ".join(_strings(_find(tab, {"type": "status", "pair": pair_name})))
+
+
+def _hover_rows(trace) -> list[list[str]]:
+    data = trace.customdata
+    rows: list[list[str]] = []
+    for row in data:
+        rows.append([str(item) for item in row])
+    return rows
 
 
 def _figure(graph) -> go.Figure:
