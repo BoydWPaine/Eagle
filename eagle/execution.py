@@ -13,17 +13,13 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from eagle.config import Config
+from eagle.config import DEFAULT_ORDER_WAIT_S, Config
 
 logger = logging.getLogger(__name__)
 
 LIVE = "live"
 SIM = "sim"
 LIVE_CONFIRM_TOKEN = "YES"
-
-# Defaults for the slippage flow. Config does not carry these yet.
-DEFAULT_ORDER_WAIT_S = 2.0
-DEFAULT_SLIPPAGE_TICKS = 2
 
 FILLED = "filled"
 PARTIAL = "partial"

@@ -10,16 +10,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from eagle.config import ContractPair
-from eagle.execution import (
-    DEFAULT_ORDER_WAIT_S,
-    DEFAULT_SLIPPAGE_TICKS,
-    FILLED,
-    ExecutionError,
-    OrderReport,
-    OrderRequest,
-    PaperExecutor,
-)
+from eagle.config import DEFAULT_ORDER_WAIT_S, DEFAULT_SLIPPAGE_TICKS, ContractPair
+from eagle.execution import FILLED, ExecutionError, OrderReport, OrderRequest, PaperExecutor
 from eagle.fees import close_fee_kind, net_pnl, pair_fees
 from eagle.market import LegQuote
 from eagle.sessions import is_open, next_open

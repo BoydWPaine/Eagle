@@ -165,10 +165,16 @@ def main(
         engine = Engine(
             storage=storage,
             market=market,
-            executor=SlippageExecutor(api),
+            executor=SlippageExecutor(
+                api,
+                order_wait_s=config.order_wait_s,
+                slippage_ticks=config.slippage_ticks,
+            ),
             pairs=config.contract_pairs,
             order_type=config.order_type,
             ignore_sessions=args.ignore_sessions,
+            order_wait_s=config.order_wait_s,
+            slippage_ticks=config.slippage_ticks,
         )
         logger.info(
             "started backend=%s order_type=%s order_wait_s=%s slippage_ticks=%s pairs=%s",
@@ -202,6 +208,8 @@ def _with_mode(config: Config, mode: str) -> Config:
         live_trading_confirmed=config.live_trading_confirmed,
         poll_interval_seconds=config.poll_interval_seconds,
         order_type=config.order_type,
+        order_wait_s=config.order_wait_s,
+        slippage_ticks=config.slippage_ticks,
         db_path=config.db_path,
         sessions=config.sessions,
         contract_pairs=config.contract_pairs,

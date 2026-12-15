@@ -12,15 +12,9 @@ from types import SimpleNamespace
 import pytest
 from tests.backend.support import leg, pair
 
-from eagle.config import ContractPair
+from eagle.config import DEFAULT_ORDER_WAIT_S, DEFAULT_SLIPPAGE_TICKS, ContractPair
 from eagle.engine import Engine
-from eagle.execution import (
-    DEFAULT_ORDER_WAIT_S,
-    DEFAULT_SLIPPAGE_TICKS,
-    FillReport,
-    PaperExecutor,
-    TqExecutor,
-)
+from eagle.execution import FillReport, PaperExecutor, TqExecutor
 from eagle.fees import net_pnl, pair_fees
 from eagle.market import LegQuote
 from eagle.slippage import (

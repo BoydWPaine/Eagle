@@ -4,8 +4,8 @@ Pure helpers decide the limit and the next step. `SlippageExecutor` drives a
 TqApi-like object (`get_quote`, `insert_order`, `cancel_order`, `wait_update`,
 `get_trade`) through `TqExecutor`. Paper fills do not use this module.
 
-`order_wait_s` and `slippage_ticks` are parameters here and on `Engine`.
-They are not config keys yet.
+`order_wait_s` and `slippage_ticks` come from config. `Engine` passes them
+into `execute_spread`. The constructor defaults match the config defaults.
 """
 
 from __future__ import annotations
@@ -14,15 +14,8 @@ import logging
 import math
 from dataclasses import dataclass
 
-from eagle.execution import (
-    DEFAULT_ORDER_WAIT_S,
-    DEFAULT_SLIPPAGE_TICKS,
-    ExecutionError,
-    FillReport,
-    OrderReport,
-    OrderRequest,
-    TqExecutor,
-)
+from eagle.config import DEFAULT_ORDER_WAIT_S, DEFAULT_SLIPPAGE_TICKS
+from eagle.execution import ExecutionError, FillReport, OrderReport, OrderRequest, TqExecutor
 from eagle.strategy import CLOSE, LEADING, OFFSET_CLOSE, OPEN, TRAILING
 
 logger = logging.getLogger(__name__)

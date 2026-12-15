@@ -193,10 +193,10 @@ the symbol, and the side (`BUY`/`ask` or `SELL`/`bid`).
 
 The Tq path (`TqSim` and live) does not use that raw cross. It uses
 Slippage order flow: the same book side plus `slippage_ticks`, then retries.
-`order_wait_s` (default 2 seconds) and `slippage_ticks` (default 2) are
-parameters of `Engine` and `SlippageExecutor`. They are not config keys yet,
-and `config.example.yaml` does not list them. A later change can read them
-from config and pass the same numbers into both.
+`order_wait_s` (default 2 seconds, must be greater than 0) and
+`slippage_ticks` (default 2, an integer >= 0) are top-level config keys.
+`load_config` stores them on `Config`. The process passes those values into
+`Engine` and `SlippageExecutor`. Omitting either key keeps the default.
 
 `order_type: market` sends no price (`limit_price=None`). In current TqSdk
 that is `price_type=ANY`. The library rejects that form for CFFEX, SHFE,
@@ -230,11 +230,13 @@ This is the order path for a connected TqApi (`TqSim` when the file says
 and `--mode backtest` stay on the paper executor: every order fills in full
 at the decision last price, and a limit is still the raw ask or bid.
 
-`Engine` and `SlippageExecutor` both take `order_wait_s` and
-`slippage_ticks`. Defaults are 2.0 seconds and 2 ticks. The engine passes
-its values into `execute_spread`, so those are the numbers a poll uses.
-`TqExecutor` uses the same 2 second default when it is constructed alone.
-Tick size is that leg's `fees.tick_size`, already stored on `LegFees`.
+`order_wait_s` and `slippage_ticks` are top-level keys. Defaults are 2
+seconds and 2 ticks, also used by `offline_config` and by `Engine` and
+`SlippageExecutor` when a caller does not pass them. `order_wait_s` must be
+a number greater than 0. `slippage_ticks` must be an integer >= 0; a boolean
+is rejected. The engine passes its values into `execute_spread`. `TqExecutor`
+uses the same 2 second default when it is constructed alone. Tick size is
+that leg's `fees.tick_size`, already stored on `LegFees`.
 
 ### Limit price
 
@@ -381,6 +383,8 @@ instruments, each with `mode`, `lot_size`, `open`, `close_today`, and
 | `lce.close_target` | `0.90` |
 | `lce.close_tolerance` | `0.002` |
 | `order_type` | `limit` |
+| `order_wait_s` | `2` |
+| `slippage_ticks` | `2` |
 | `sessions.enforce` | `true` |
 | `sessions.timezone` | `Asia/Shanghai` |
 | `sessions.weekdays` | `mon`, `tue`, `wed`, `thu`, `fri` |
@@ -389,7 +393,8 @@ instruments, each with `mode`, `lot_size`, `open`, `close_today`, and
 `mode` is `sim` or `live`. `order_type` is `market` or `limit`. `lots` is an
 integer >= 1. `lce.open_high` must be greater than `lce.open_low`. The two
 contract symbols must differ. `broker.broker_id` is the TqSdk futures-company
-name, for example `H海通期货`, not a number.
+name, for example `H海通期货`, not a number. `order_wait_s` must be greater
+than 0. `slippage_ticks` must be an integer >= 0.
 
 `sessions.timezone` must be an IANA name. `sessions.weekdays` uses `mon`,
 `tue`, `wed`, `thu`, `fri`, `sat`, and `sun`. Each window is `HH:MM:SS`,
@@ -525,9 +530,8 @@ file that still has `contracts`, `lce`, top-level `lots`, or top-level
 `fees`. Those keys are unknown. `KQ.m@...` remains a valid leg symbol.
 `load_config` still pops `dashboard` and ignores it. `order_type` stays
 top-level (`market` or `limit`, default `limit`) and applies to every pair.
-`order_wait_s` and `slippage_ticks` are not config keys. `Engine` and
-`SlippageExecutor` take them as parameters (defaults 2 seconds and 2 ticks)
-until a later change wires them from config.
+`order_wait_s` (default 2, must be > 0) and `slippage_ticks` (default 2,
+integer >= 0) are top-level too and apply to every pair.
 
 The dashboard loads pairs with this function in `eagle/config.py`. It does
 not go through `load_config`, so it does not need `tqsdk` or `broker`.
