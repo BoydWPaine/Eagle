@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 import pytest
 
-from eagle.dashboard.figures import format_threshold, ratio_figure
+from eagle.dashboard.figures import format_leg_price, format_threshold, ratio_figure
 from eagle.dashboard.time import format_beijing
 
 
@@ -115,12 +115,13 @@ def test_beijing_hover_label_ignores_local_timezone(monkeypatch: pytest.MonkeyPa
         trades = pd.DataFrame(columns=["ts", "event", "side", "ratio"])
         fig = ratio_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95)
         line = _line(fig)
-        assert list(line.customdata) == [crossed]
+        assert _hover_rows(line) == [[crossed, "—", "—"]]
         assert list(line.x) == [0]
         assert line.name == "price ratio"
-        assert "%{customdata}" in line.hovertemplate
+        assert line.hovertemplate == _LINE_HOVER
         assert "%{y}" in line.hovertemplate
         assert "%{x}" not in line.hovertemplate
+        assert fig.layout.yaxis.hoverformat == ".6f"
     finally:
         if previous is None:
             monkeypatch.delenv("TZ", raising=False)
@@ -160,7 +161,9 @@ def test_points_across_session_breaks_share_consecutive_positions() -> None:
     labels = [format_beijing(ts) for ts in timestamps]
     line = _line(fig)
     assert list(line.x) == list(range(n))
-    assert list(line.customdata) == labels
+    assert [row[0] for row in _hover_rows(line)] == labels
+    assert [row[1:] for row in _hover_rows(line)] == [["—", "—"]] * n
+    assert line.hovertemplate == _LINE_HOVER
     assert line.connectgaps is True
     _assert_hidden_x_axis(fig)
 
@@ -174,6 +177,74 @@ def test_points_across_session_breaks_share_consecutive_positions() -> None:
     assert list(markers["close"].customdata) == [labels[1], labels[5]]
 
 
+def test_leg_price_hover_uses_symbols_and_two_decimals() -> None:
+    ticks = pd.DataFrame(
+        {
+            "ts": ["2026-03-02T01:00:01Z", "2026-03-02T01:05:00Z"],
+            "leading_symbol": ["GFEX.li2706", "SHFE.au2704"],
+            "trailing_symbol": ["GFEX.lc2705", "SHFE.au2702"],
+            "leading_price": [72800, 612.5],
+            "trailing_price": [80500.5, 610],
+            "ratio": [0.904348, 1.004098],
+        }
+    )
+    trades = pd.DataFrame(columns=["ts", "event", "side", "ratio"])
+    fig = ratio_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95)
+    line = _line(fig)
+    assert line.hovertemplate == _LINE_HOVER
+    assert _hover_rows(line) == [
+        [
+            format_beijing("2026-03-02T01:00:01Z"),
+            "GFEX.li2706 72,800.00",
+            "GFEX.lc2705 80,500.50",
+        ],
+        [
+            format_beijing("2026-03-02T01:05:00Z"),
+            "SHFE.au2704 612.50",
+            "SHFE.au2702 610.00",
+        ],
+    ]
+    assert format_leg_price("GFEX.li2706", 72800) == "GFEX.li2706 72,800.00"
+    assert list(line.y) == ticks["ratio"].tolist()
+
+
+def test_missing_leg_price_hover_is_not_nan() -> None:
+    ticks = pd.DataFrame(
+        {
+            "ts": [
+                "2026-03-02T01:00:01Z",
+                "2026-03-02T01:05:00Z",
+                "2026-03-02T01:10:00Z",
+                "2026-03-02T01:15:00Z",
+            ],
+            "leading_symbol": ["GFEX.li2706", "GFEX.li2706", "GFEX.li2706", float("nan")],
+            "trailing_symbol": ["GFEX.lc2705", "GFEX.lc2705", None, "nan"],
+            "leading_price": pd.Series([72800.0, float("nan"), None, float("inf")], dtype=object),
+            "trailing_price": pd.Series([None, 80000.0, float("nan"), "nan"], dtype=object),
+            "ratio": [0.91, 0.90, 0.89, 0.88],
+        }
+    )
+    trades = pd.DataFrame(columns=["ts", "event", "side", "ratio"])
+    fig = ratio_figure(ticks, trades, open_low=0.85, close_target=0.90, open_high=0.95)
+    rows = _hover_rows(_line(fig))
+    assert rows[0] == [
+        format_beijing(ticks.iloc[0]["ts"]),
+        "GFEX.li2706 72,800.00",
+        "GFEX.lc2705 —",
+    ]
+    assert rows[1] == [
+        format_beijing(ticks.iloc[1]["ts"]),
+        "GFEX.li2706 —",
+        "GFEX.lc2705 80,000.00",
+    ]
+    assert rows[2][1] == "GFEX.li2706 —"
+    assert rows[2][2] == "—"
+    assert rows[3] == [format_beijing(ticks.iloc[3]["ts"]), "—", "—"]
+    assert "nan" not in " ".join(" ".join(row) for row in rows).lower()
+    assert format_leg_price("GFEX.li2706", float("nan")) == "GFEX.li2706 —"
+    assert format_leg_price(None, None) == "—"
+
+
 def test_empty_frames_still_draw_thresholds() -> None:
     ticks = pd.DataFrame(columns=["ts", "ratio"])
     trades = pd.DataFrame(columns=["ts", "event", "side", "ratio"])
@@ -181,6 +252,22 @@ def test_empty_frames_still_draw_thresholds() -> None:
     assert _markers(fig) == {}
     assert sorted(float(shape.y0) for shape in fig.layout.shapes) == [0.85, 0.90, 0.95]
     _assert_hidden_x_axis(fig)
+
+
+_LINE_HOVER = "%{customdata[0]}<br>%{y}<br>%{customdata[1]}<br>%{customdata[2]}<extra></extra>"
+
+
+def _hover_rows(trace) -> list[list[str]]:
+    data = trace.customdata
+    if data is None or len(data) == 0:
+        return []
+    rows: list[list[str]] = []
+    for row in data:
+        if isinstance(row, str):
+            rows.append([row])
+        else:
+            rows.append([str(item) for item in row])
+    return rows
 
 
 def _hover_strings(node: object) -> list[str]:

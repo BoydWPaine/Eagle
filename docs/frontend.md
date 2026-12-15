@@ -8,7 +8,7 @@ Pairs, thresholds, and sessions come from `load_contract_pairs`. The dashboard r
 
 Each tab draws that pair's `ratio` series. Points are at indexes `0 .. n-1` in `ts` order, so a closed session does not leave empty space. The 10:15–10:30 break, the midday break, a night gap, overnight, and weekends sit out of the series: the last point before a close and the first point after it are neighbors, and the line connects them. The x-axis line, ticks, and tick labels are hidden. The y-axis stays.
 
-Hover text is formatted in Python and stored on the trace as `customdata`. Plotly prints that string and the y value (the price ratio with six decimals). It does not format the timestamp in the browser.
+Hover text is formatted in Python and stored on the price-ratio trace as `customdata`. Plotly prints four lines and does not format the timestamp in the browser: the Beijing time (`customdata[0]`), the y value (the price ratio with six decimals), the leading leg (`customdata[1]`), and the trailing leg (`customdata[2]`). A leg line is that tick's symbol and its `leading_price` or `trailing_price`, with thousands separators and two decimal places (`GFEX.li2706 72,800.00`), the same format as the status panel's last price. A missing price is an em dash (`GFEX.li2706 —`) and is never `nan`. Each tab uses the symbols stored on that pair's ticks.
 
 The chart draws `open_low`, `close_target`, and `open_high` from that pair's `price_ratio`. Each line is labeled with the name and the value at four decimal places: `0.85` is `0.8500`, `0.9` is `0.9000`, and `0.95` is `0.9500`. The caption under the tab uses the same four decimals. The lines stay at the raw threshold values.
 
