@@ -213,6 +213,34 @@ class Storage:
             ),
         )
 
+    def pair_ratios(self, pair: str, limit: int | None = None) -> list[float]:
+        """Ratios for `pair`, oldest to newest by rowid.
+
+        `limit` keeps the newest rows only, still oldest to newest. Order is
+        rowid, not `ts`, so an earlier day that was written later stays later.
+        Skipped polls are not rows.
+        """
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+        ):
+            raise StorageError("limit must be an integer >= 1")
+        if limit is None:
+            query = "SELECT ratio FROM ticks WHERE pair = ? ORDER BY rowid"
+            args: tuple[object, ...] = (pair,)
+        else:
+            query = """
+                SELECT ratio FROM (
+                    SELECT ratio, rowid AS tick_id
+                    FROM ticks
+                    WHERE pair = ?
+                    ORDER BY rowid DESC
+                    LIMIT ?
+                )
+                ORDER BY tick_id
+            """
+            args = (pair, limit)
+        return [float(row["ratio"]) for row in self.conn.execute(query, args)]
+
     def insert_order(
         self,
         ts: str,

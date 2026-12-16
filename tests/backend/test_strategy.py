@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from decimal import Decimal
 
 import pytest
 
@@ -36,6 +37,15 @@ PARAMS = StrategyParams(
 )
 
 
+def _biased(current: float | Decimal, *, falling: bool, count: int = 34) -> list[Decimal]:
+    """Strictly monotone series ending at `current`, long enough for the default windows."""
+    current_d = current if isinstance(current, Decimal) else Decimal(str(current))
+    step = Decimal("0.001")
+    if falling:
+        return [current_d + step * (count - 1 - index) for index in range(count)]
+    return [current_d - step * (count - 1 - index) for index in range(count)]
+
+
 @pytest.mark.parametrize(
     ("side", "lce", "action", "result_side"),
     [
@@ -63,17 +73,26 @@ PARAMS = StrategyParams(
     ],
 )
 def test_state_machine(side, lce, action, result_side):
-    decision = decide(side, lce, PARAMS)
+    ratios = None
+    if side == "flat":
+        # A confirming series, so a flat hold is the threshold and not the warmup.
+        ratios = _biased(lce, falling=lce > PARAMS.close_target or lce >= PARAMS.open_high)
+    decision = decide(side, lce, PARAMS, ratios)
     assert decision.action == action
     assert decision.side == result_side
 
 
 def test_price_ratio_boundaries_use_decimal_tolerance():
-    assert decide("flat", lce_ratio(85000, 100000), PARAMS).action == HOLD
-    assert decide("flat", lce_ratio(84980, 100000), PARAMS).action == OPEN
-    assert decide("flat", lce_ratio(84980, 100000), PARAMS).side == LONG_LEADING
-    assert decide("flat", lce_ratio(95000, 100000), PARAMS).action == HOLD
-    opened = decide("flat", lce_ratio(95020, 100000), PARAMS)
+    exact_low = lce_ratio(85000, 100000)
+    below_low = lce_ratio(84980, 100000)
+    exact_high = lce_ratio(95000, 100000)
+    above_high = lce_ratio(95020, 100000)
+    assert decide("flat", exact_low, PARAMS, _biased(exact_low, falling=False)).action == HOLD
+    opened_long = decide("flat", below_low, PARAMS, _biased(below_low, falling=False))
+    assert opened_long.action == OPEN
+    assert opened_long.side == LONG_LEADING
+    assert decide("flat", exact_high, PARAMS, _biased(exact_high, falling=True)).action == HOLD
+    opened = decide("flat", above_high, PARAMS, _biased(above_high, falling=True))
     assert opened.action == OPEN
     assert opened.side == SHORT_LEADING
     assert decide(LONG_LEADING, lce_ratio(90200, 100000), PARAMS).action == CLOSE

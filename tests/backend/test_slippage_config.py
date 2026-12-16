@@ -26,6 +26,10 @@ def test_example_and_offline_defaults_match():
     assert loaded.slippage_ticks == 2
     assert offline.order_wait_s == loaded.order_wait_s
     assert offline.slippage_ticks == loaded.slippage_ticks
+    assert loaded.period_short == 13
+    assert loaded.period_long == 34
+    assert offline.period_short == loaded.period_short
+    assert offline.period_long == loaded.period_long
 
 
 def test_omitted_keys_default_to_two_seconds_and_two_ticks(tmp_path):

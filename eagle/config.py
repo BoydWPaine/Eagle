@@ -10,6 +10,7 @@ from typing import Self
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
 
 from eagle.sessions import SessionsConfig, SessionWindow
+from eagle.strategy import DEFAULT_PERIOD_LONG, DEFAULT_PERIOD_SHORT
 
 MODES = ("sim", "live")
 ORDER_TYPES = ("market", "limit")
@@ -177,6 +178,8 @@ class Config:
     db_path: str
     sessions: SessionsConfig
     contract_pairs: tuple[ContractPair, ...]
+    period_short: int
+    period_long: int
 
 
 def _builtin_pairs() -> tuple[ContractPair, ...]:
@@ -253,6 +256,8 @@ def offline_config() -> Config:
         db_path="data/eagle.sqlite3",
         sessions=sessions,
         contract_pairs=_builtin_pairs(),
+        period_short=DEFAULT_PERIOD_SHORT,
+        period_long=DEFAULT_PERIOD_LONG,
     )
 
 
@@ -269,6 +274,8 @@ _ENGINE_KEYS = {
     "storage",
     "dashboard",
     "contract_pairs",
+    "period_short",
+    "period_long",
 }
 
 
@@ -330,6 +337,14 @@ def load_config(path: str | Path) -> Config:
     db_path = _text(_require_key(storage, "db_path", "storage"), "storage.db_path")
     top_sessions, top_present = _top_sessions(data)
     pairs = _contract_pairs(data, top_sessions, top_present)
+    period_short = _period(
+        _optional(data, "period_short", DEFAULT_PERIOD_SHORT, "period_short"),
+        "period_short",
+    )
+    period_long = _period(
+        _optional(data, "period_long", DEFAULT_PERIOD_LONG, "period_long"),
+        "period_long",
+    )
     config = Config(
         tqsdk=tqsdk,
         broker=broker,
@@ -342,6 +357,8 @@ def load_config(path: str | Path) -> Config:
         db_path=db_path,
         sessions=top_sessions,
         contract_pairs=pairs,
+        period_short=period_short,
+        period_long=period_long,
     )
     if config.mode == "live" and config.live_trading_confirmed:
         _reject_placeholders(config)
@@ -611,6 +628,13 @@ def _choice(value: object, path: str, choices: tuple[str, ...]) -> str:
         allowed = ", ".join(choices)
         raise ConfigError(f"{path} must be one of: {allowed}")
     return str(value)
+
+
+def _period(value: object, path: str) -> int:
+    number = _integer(value, path)
+    if number < 1:
+        raise ConfigError(f"{path} must be >= 1")
+    return number
 
 
 def _integer(value: object, path: str) -> int:

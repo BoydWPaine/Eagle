@@ -6,7 +6,7 @@ import logging
 from datetime import UTC, datetime
 
 import pytest
-from tests.backend.support import leg, pair
+from tests.backend.support import leg, pair, prime
 
 from eagle.config import example_fees
 from eagle.engine import OFFLINE_HALF_SPREAD, Engine, OfflineFeed
@@ -82,7 +82,7 @@ def _book(leading: LegQuote, trailing: LegQuote) -> dict[str, LegQuote]:
     return {leading.symbol: leading, trailing.symbol: trailing}
 
 
-def _priced(tmp_path, order_type="limit"):
+def _priced(tmp_path, order_type="limit", side="long"):
     storage = Storage(tmp_path / "eagle.sqlite3")
     engine = Engine(
         storage=storage,
@@ -91,6 +91,7 @@ def _priced(tmp_path, order_type="limit"):
         pairs=(SPEC,),
         order_type=order_type,
         clock=lambda: WHEN,
+        **prime(storage, SPEC, side),
     )
     return storage, engine
 
@@ -141,7 +142,7 @@ def test_long_leading_buys_ask_and_sells_bid_on_open_and_close(tmp_path):
 
 
 def test_short_leading_buys_ask_and_sells_bid_on_open_and_close(tmp_path):
-    storage, engine = _priced(tmp_path)
+    storage, engine = _priced(tmp_path, side="short")
     try:
         assert (
             engine.step(

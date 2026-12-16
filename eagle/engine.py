@@ -1,4 +1,4 @@
-"""One poll: store each open pair's ratio, then open, close, or hold."""
+"""One poll: decide from the ratio series, store the tick, then open, close, or hold."""
 
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ from eagle.slippage import SpreadLeg, SpreadPlan
 from eagle.storage import Storage, StoredPosition
 from eagle.strategy import (
     CLOSE,
+    DEFAULT_PERIOD_LONG,
+    DEFAULT_PERIOD_SHORT,
     HOLD,
     LEADING,
     OPEN,
@@ -53,6 +55,8 @@ class Engine:
         ignore_sessions: bool = False,
         order_wait_s: float = DEFAULT_ORDER_WAIT_S,
         slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+        period_short: int = DEFAULT_PERIOD_SHORT,
+        period_long: int = DEFAULT_PERIOD_LONG,
     ) -> None:
         if order_type not in ("market", "limit"):
             raise ExecutionError("order_type must be market or limit")
@@ -65,11 +69,20 @@ class Engine:
         self.order_type = order_type
         self.order_wait_s = float(order_wait_s)
         self.slippage_ticks = slippage_ticks
+        self.period_short = _require_period(period_short, "period_short")
+        self.period_long = _require_period(period_long, "period_long")
         self.clock = clock or (lambda: datetime.now(UTC))
         self.sleeper = sleeper or time.sleep
         self.ignore_sessions = ignore_sessions
         self.positions: dict[str, StoredPosition | None] = {
             pair.name: storage.open_position(pair.name) for pair in pairs
+        }
+        # Startup history only. Each later poll is appended once in _observe.
+        # The tick row is inserted after the decision, so it is not in this
+        # load and must not be read back into the series on the same poll.
+        self._window = max(self.period_short, self.period_long)
+        self._ratios: dict[str, list[float]] = {
+            pair.name: storage.pair_ratios(pair.name, self._window) for pair in pairs
         }
 
     def position_for(self, name: str) -> StoredPosition | None:
@@ -142,6 +155,9 @@ class Engine:
             return "skip"
         ratio = price_ratio(leading.last_price, trailing.last_price)
         ratio_float = float(ratio)
+        # Append before the insert below. Reading ticks again here would
+        # count this poll twice if the row had already been written.
+        series = tuple(self._observe(pair.name, ratio_float))
         position = self.positions[pair.name]
         side = position.side if position is not None else "flat"
         params = StrategyParams(
@@ -150,7 +166,14 @@ class Engine:
             close_target=pair.price_ratio.close_target,
             close_tolerance=pair.price_ratio.close_tolerance,
         )
-        decision = decide(side, ratio, params)
+        decision = decide(
+            side,
+            ratio,
+            params,
+            series,
+            period_short=self.period_short,
+            period_long=self.period_long,
+        )
         ts = self._timestamp()
         logger.info(
             "pair=%s ratio=%.6f leading=%s %.2f bid=%s ask=%s "
@@ -209,6 +232,15 @@ class Engine:
             self.storage.rollback()
             raise
         return decision.action
+
+    def _observe(self, name: str, ratio: float) -> list[float]:
+        """Append one poll and keep only the last max-period points."""
+        series = self._ratios[name]
+        series.append(ratio)
+        extra = len(series) - self._window
+        if extra > 0:
+            del series[:extra]
+        return series
 
     def _requests(
         self,
@@ -476,6 +508,12 @@ class Engine:
         )
 
 
+def _require_period(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ExecutionError(f"{name} must be an integer >= 1")
+    return value
+
+
 def _log_reports(pair_name: str, reports: list[OrderReport] | tuple[OrderReport, ...]) -> None:
     for report in reports:
         price = report.request.limit_price
@@ -620,6 +658,8 @@ def run_offline_session(
             pairs=config.contract_pairs,
             order_type=config.order_type,
             ignore_sessions=ignore_sessions,
+            period_short=config.period_short,
+            period_long=config.period_long,
         )
         logger.info(
             "offline %s: no TqAuth pairs=%s db=%s",
