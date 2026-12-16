@@ -439,9 +439,10 @@ if not path.is_file():
     print("missing missing")
     raise SystemExit(0)
 
+# setup: rows are warmup history the harness stored. They are not engine output.
 SQL = {
-    "ticks": "SELECT COUNT(*) FROM ticks",
-    "trades": "SELECT COUNT(*) FROM trades",
+    "ticks": "SELECT COUNT(*) FROM ticks WHERE ts NOT LIKE 'setup:%'",
+    "trades": "SELECT COUNT(*) FROM trades WHERE ts NOT LIKE 'setup:%'",
 }
 
 
@@ -573,6 +574,26 @@ start_engine() {
   else
     mark_fail "eagle --help does not document --ignore-sessions; refusing to start a sim that idles on the GFEX clock"
     return 0
+  fi
+  # Stored ticks, one short of the longer moving-average window. The engine
+  # rebuilds the series from them and the first offline quote completes it.
+  # The rows use the ts prefix setup: and are not counted as engine output.
+  if [[ -n "$SIM_DB" ]]; then
+    local seed_script="$ROOT/.cursor/skills/verify-eagle/multi_pair.py"
+    if ! "$PY" "$seed_script" seed-warmup \
+      --config "$SIM_CONFIG" --db "$SIM_DB" --repo "$ROOT" \
+      >"$EVIDENCE/warmup-seed.txt" 2>"$EVIDENCE/warmup-seed.err"; then
+      say "----- warmup seed -----"
+      if [[ -s "$EVIDENCE/warmup-seed.err" ]]; then
+        tee -a "$LOG" <"$EVIDENCE/warmup-seed.err"
+      fi
+      if [[ -s "$EVIDENCE/warmup-seed.txt" ]]; then
+        tee -a "$LOG" <"$EVIDENCE/warmup-seed.txt"
+      fi
+      mark_fail "start CLI engine in sim mode: warmup seed failed (see $EVIDENCE/warmup-seed.err)"
+      return 0
+    fi
+    say "warmup seed: $(tr -d '\n' <"$EVIDENCE/warmup-seed.txt")"
   fi
   log="$EVIDENCE/engine.log"
   collect_cred_unset
@@ -887,12 +908,12 @@ drive_trade_history() {
   trades="${trades%% *}"
   say "trade history db: ${db}"
   say "trade history poll_interval_seconds: ${poll}"
-  say "trade history ticks=${ticks} trades=${trades}"
+  say "trade history engine ticks=${ticks} trades=${trades} (setup warmup ticks excluded)"
   if [[ "$ticks" =~ ^[0-9]+$ && "$trades" =~ ^[0-9]+$ && "$ticks" -gt 0 && "$trades" -gt 0 ]]; then
-    mark_pass "trade history ticks=${ticks} trades=${trades}"
+    mark_pass "trade history ticks=${ticks} trades=${trades} (engine rows; setup warmup ticks excluded)"
     return 0
   fi
-  mark_fail "trade history ticks=${ticks} trades=${trades} db=${db} poll_interval_seconds=${poll}. Offline sim sleeps poll_interval_seconds before each quote, then writes a tick. It writes a trade when a pair's ratio is below that pair's price_ratio.open_low or above price_ratio.open_high, or when an open position is within price_ratio.close_tolerance of price_ratio.close_target. Built-in quote ratios are 0.80, 0.88, 0.90, 0.90. Example open_low values are lithium 0.8802, silicon 3.5, gold 0.995, and silver 0.995. Each is above 0.80, so the first quote opens every pair and both tables have rows after one poll interval once import has finished. Thresholds that contain every quote never write a trade, at any duration. The harness waits min(90, max(12, ceil(poll)*2+20)) seconds, does not change those thresholds, and does not insert rows."
+  mark_fail "trade history ticks=${ticks} trades=${trades} db=${db} poll_interval_seconds=${poll}. Counts exclude ts prefix setup:. The harness stores that warmup before start: one tick short of max(period_short, period_long) per pair, older ratios 0.5 and recent ratios 0.75. The engine rebuilds the series from those ticks. Offline sim sleeps poll_interval_seconds before each quote, then writes a tick. A flat pair opens only when the ratio and both moving averages confirm it. long_leading needs the ratio, MA(short), and MA(long) all below open_low, with MA(short) above MA(long). short_leading needs the ratio and both averages above open_high, with MA(short) below MA(long). The first offline quote is 0.80, which completes that window. Built-in quote ratios are 0.80, 0.88, 0.90, 0.90. Example open_low values are lithium 0.8802, silicon 3.5, gold 0.995, and silver 0.995. Close rules are unchanged. The harness does not change those thresholds or the periods, and does not insert orders or trades."
   if [[ -f "$base/engine.log" ]]; then
     say "----- engine.log (tail) -----"
     tail -n 20 "$base/engine.log" | tee -a "$LOG"
