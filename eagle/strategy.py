@@ -8,6 +8,7 @@ includes a ratio of 0.902.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -23,6 +24,11 @@ SHORT_HYDROXIDE = "short_hydroxide"
 HOLD = "hold"
 OPEN = "open"
 CLOSE = "close"
+
+# Simple moving-average windows for the open rule. Config keys use these
+# when the YAML omits them. The longer window is the warmup.
+DEFAULT_PERIOD_SHORT = 13
+DEFAULT_PERIOD_LONG = 34
 
 LEADING = "leading"
 TRAILING = "trailing"
@@ -87,18 +93,41 @@ def compute_lce(hydroxide_price: float, carbonate_price: float) -> float:
     return float(lce_ratio(hydroxide_price, carbonate_price))
 
 
+def _period(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1")
+    return value
+
+
+def _moving_average(ratios: Sequence[float | Decimal], period: int) -> Decimal:
+    """Simple average of the last `period` points. The last point is the current poll."""
+    window = ratios[-period:]
+    total = sum((_decimal(item) for item in window), Decimal(0))
+    return total / Decimal(period)
+
+
 def decide(
     side: str,
     ratio: float | Decimal,
     params: StrategyParams,
+    ratios: Sequence[float | Decimal] | None = None,
+    period_short: int = DEFAULT_PERIOD_SHORT,
+    period_long: int = DEFAULT_PERIOD_LONG,
 ) -> Decision:
     """Choose hold, open, or close. At most one position is ever open per pair.
 
-    Flat and ratio < open_low opens long_leading (buy leading, sell trailing).
-    Flat and ratio > open_high opens short_leading.
+    Flat opens long_leading only when all of these are strict:
+    the ratio and both moving averages are below open_low, and the short
+    average is above the long average. Flat opens short_leading only when
+    the ratio and both averages are above open_high, and the short average
+    is below the long average. `ratios` is that pair's polls, oldest to
+    newest, and already includes the current poll once. Fewer than
+    max(period_short, period_long) points holds.
+
     In a position, |ratio - close_target| <= close_tolerance closes both legs.
     Every other case holds, including another open signal while a position
-    is already open. Equality at the open bounds does not open.
+    is already open. Equality at the open bounds does not open. The close
+    check does not read the averages.
     """
     if side not in SIDES:
         raise ValueError(f"unknown position side: {side}")
@@ -108,9 +137,18 @@ def decide(
         if distance <= _decimal(params.close_tolerance):
             return Decision(CLOSE, side)
         return Decision(HOLD, side)
-    if value < _decimal(params.open_low):
+    short = _period(period_short, "period_short")
+    long = _period(period_long, "period_long")
+    series = () if ratios is None else ratios
+    if len(series) < max(short, long):
+        return Decision(HOLD, None)
+    short_ma = _moving_average(series, short)
+    long_ma = _moving_average(series, long)
+    open_low = _decimal(params.open_low)
+    open_high = _decimal(params.open_high)
+    if value < open_low and short_ma < open_low and long_ma < open_low and short_ma > long_ma:
         return Decision(OPEN, LONG_LEADING)
-    if value > _decimal(params.open_high):
+    if value > open_high and short_ma > open_high and long_ma > open_high and short_ma < long_ma:
         return Decision(OPEN, SHORT_LEADING)
     return Decision(HOLD, None)
 

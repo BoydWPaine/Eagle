@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.backend.support import leg, pair
+from tests.backend.support import leg, pair, prime
 
 from eagle.config import DEFAULT_ORDER_WAIT_S, DEFAULT_SLIPPAGE_TICKS, ContractPair
 from eagle.engine import Engine
@@ -290,6 +290,7 @@ def _start(
     spec = make_pair() if spec is None else spec
     tmp_path.mkdir(parents=True, exist_ok=True)
     storage = Storage(tmp_path / "eagle.sqlite3")
+    periods = prime(storage, spec, "long")
     if seed is not None:
         seed(storage, spec)
         storage.commit()
@@ -313,6 +314,8 @@ def _start(
             sleeper=_record,
             order_wait_s=order_wait_s,
             slippage_ticks=slippage_ticks,
+            period_short=periods["period_short"],
+            period_long=periods["period_long"],
         )
     except Exception:
         storage.close()

@@ -50,7 +50,7 @@ both and exits before `connect`.
 
 What the harness does:
 
-- The trade-history sim is a different process. It passes `--ignore-sessions` so its ticks do not depend on the clock. This check does not.
+- The trade-history sim is a different process. It passes `--ignore-sessions` so its ticks do not depend on the clock, and its database is the one that receives `setup:` warmup ticks. This check does not, and its database is not seeded.
 - If `eagle/__main__.py`, `eagle/sessions.py`, or `config.example.yaml` is missing, both steps print `not present on this ref`.
 - Otherwise it writes `<evidence>/session-idle.config.yaml` the same way as the sim config: credential fields are `blank`, `mode` is `sim`, `live_trading_confirmed` is false, and the database is `<evidence>/session-idle.sqlite3`. `sessions.enforce` is true. The windows and weekdays come from the example, including a pair that carries its own block. The report compares the top-level windows to `SessionsConfig()` defaults. Those windows match, so `defaults_match` is `yes`. That comparison is reported; it is not a pass/fail by itself.
 - It asks `eagle.sessions.is_open` and `next_open` with `datetime.now(UTC)` for every pair schedule.

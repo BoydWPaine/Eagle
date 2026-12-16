@@ -175,6 +175,8 @@ def main(
             ignore_sessions=args.ignore_sessions,
             order_wait_s=config.order_wait_s,
             slippage_ticks=config.slippage_ticks,
+            period_short=config.period_short,
+            period_long=config.period_long,
         )
         logger.info(
             "started backend=%s order_type=%s order_wait_s=%s slippage_ticks=%s pairs=%s",
@@ -213,6 +215,8 @@ def _with_mode(config: Config, mode: str) -> Config:
         db_path=config.db_path,
         sessions=config.sessions,
         contract_pairs=config.contract_pairs,
+        period_short=config.period_short,
+        period_long=config.period_long,
     )
 
 

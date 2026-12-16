@@ -7,7 +7,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
-from tests.backend.support import pair
+from tests.backend.support import pair, prime
 
 from eagle.config import ContractLeg, ContractPair, LegFees, PriceRatio, load_config
 from eagle.engine import Engine
@@ -56,6 +56,8 @@ def test_two_pairs_open_and_close_independently_in_one_poll(tmp_path, caplog):
         close_tolerance=0.0002,
     )
     storage = Storage(tmp_path / "eagle.sqlite3")
+    periods = prime(storage, lithium, "long")
+    prime(storage, gold, "long")
     engine = Engine(
         storage=storage,
         market=object(),
@@ -63,6 +65,7 @@ def test_two_pairs_open_and_close_independently_in_one_poll(tmp_path, caplog):
         pairs=(lithium, gold),
         order_type="limit",
         clock=lambda: WHEN,
+        **periods,
     )
     try:
         first = {
@@ -116,6 +119,7 @@ def test_unequal_lots_drive_fees_and_pnl(tmp_path):
         pairs=(gold,),
         order_type="limit",
         clock=lambda: WHEN,
+        **prime(storage, gold, "long"),
     )
     try:
         engine.step(
@@ -183,6 +187,8 @@ def test_gold_night_runs_while_lithium_stays_closed(tmp_path):
 
     storage = Storage(tmp_path / "eagle.sqlite3")
     moment = datetime(2026, 12, 12, 1, 0, 0, tzinfo=SH)
+    # Lithium is outside its session, so only gold is primed. Seeding lithium
+    # would leave rows the closed pair never polled.
     engine = Engine(
         storage=storage,
         market=_Market(),
@@ -190,11 +196,13 @@ def test_gold_night_runs_while_lithium_stays_closed(tmp_path):
         pairs=(lithium, gold),
         order_type="limit",
         clock=lambda: moment,
+        **prime(storage, gold, "long"),
     )
     try:
         engine.run(max_polls=1)
         assert polls == [1]
-        assert [row["pair"] for row in storage.rows("ticks")] == [gold.name]
+        assert {row["pair"] for row in storage.rows("ticks")} == {gold.name}
+        assert storage.rows("ticks")[-1]["ratio"] == 0.8
         assert [row["pair"] for row in storage.rows("trades")] == [gold.name]
         assert engine.position_for(lithium.name) is None
         assert engine.position_for(gold.name) is not None

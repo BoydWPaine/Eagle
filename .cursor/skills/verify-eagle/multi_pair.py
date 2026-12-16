@@ -21,9 +21,10 @@ from zoneinfo import ZoneInfo
 import yaml
 
 from eagle.config import ConfigError, load_config
-from eagle.engine import Engine, OfflineFeed
+from eagle.engine import OFFLINE_QUOTES, Engine, OfflineFeed
 from eagle.execution import PaperExecutor
 from eagle.storage import LEGACY_PAIR_NAME, Storage
+from eagle.strategy import LONG_LEADING, OPEN, StrategyParams, decide, price_ratio
 
 LITHIUM = "Lithium(GFEX.li2706/GFEX.lc2705)"
 SILICON = "Silicon(GFEX.ps2702/GFEX.si2702)"
@@ -43,6 +44,19 @@ SH = ZoneInfo("Asia/Shanghai")
 # Friday night, and the same session after it crosses into Saturday.
 BEFORE_MIDNIGHT = datetime(2026, 12, 11, 23, 30, tzinfo=SH)
 AFTER_MIDNIGHT = datetime(2026, 12, 12, 1, 0, tzinfo=SH)
+
+# Warmup rows the harness stores before the engine starts. The engine rebuilds
+# each pair's ratio series from these ticks. The timestamp prefix is not an
+# engine clock value, so later counts can ignore the setup and keep only rows
+# the engine wrote. Orders and trades are never seeded.
+SETUP_TS_PREFIX = "setup:"
+ENGINE_TS_SQL = "ts NOT LIKE 'setup:%'"
+# Both levels sit under the tightest example open_low (lithium 0.8802).
+# The first offline quote is 0.80. Older points are the lower level when the
+# short period is the shorter window, so the short average of the completed
+# series is above the long average and both averages stay under open_low.
+WARMUP_LOW = 0.5
+WARMUP_HIGH = 0.75
 
 CREDENTIAL_KEYS = {
     "user",
@@ -263,6 +277,150 @@ def _expect_reject(path: Path, needle: str, label: str) -> None:
         emit(False, f"{label} was accepted by load_config")
 
 
+def _upcoming_ratio() -> tuple[object, float]:
+    """Ratio of the first offline quote, as the engine will append it."""
+    leading, trailing = OFFLINE_QUOTES[0]
+    ratio = price_ratio(leading, trailing)
+    return ratio, float(ratio)
+
+
+def warmup_history(period_short: int, period_long: int) -> list[float]:
+    """Stored ratios that let the next offline quote open long_leading.
+
+    The engine keeps max(period_short, period_long) points and appends the
+    current poll. This is one point short of that window, oldest first.
+    """
+    window = max(period_short, period_long)
+    seeded = window - 1
+    if seeded < 1:
+        raise RuntimeError("moving-average window must leave at least one stored tick")
+    if period_short <= period_long:
+        recent = min(max(period_short - 1, 0), seeded)
+        older = seeded - recent
+        return [WARMUP_LOW] * older + [WARMUP_HIGH] * recent
+    recent = min(max(period_long - 1, 0), seeded)
+    older = seeded - recent
+    # The short window is the longer one, so the older points are the higher
+    # ones. That puts the short average above the long average.
+    return [WARMUP_HIGH] * older + [WARMUP_LOW] * recent
+
+
+def _completed_series(stored: list[float], upcoming: float, window: int) -> list[float]:
+    series = [*stored, upcoming]
+    extra = len(series) - window
+    if extra > 0:
+        del series[:extra]
+    return series
+
+
+def _assert_long_open(
+    pairs: tuple[object, ...],
+    stored: list[float],
+    period_short: int,
+    period_long: int,
+    upcoming: object,
+    upcoming_float: float,
+) -> None:
+    window = max(period_short, period_long)
+    series = _completed_series(stored, upcoming_float, window)
+    for pair in pairs:
+        band = pair.price_ratio
+        decision = decide(
+            "flat",
+            upcoming,
+            StrategyParams(band.open_low, band.open_high, band.close_target, band.close_tolerance),
+            series,
+            period_short=period_short,
+            period_long=period_long,
+        )
+        if decision.action != OPEN or decision.side != LONG_LEADING:
+            raise RuntimeError(
+                f"warmup history would not open {pair.name} ({decision.action}, {decision.side})"
+            )
+
+
+def _warmup_summary(
+    pairs: tuple[object, ...],
+    ratios: list[float],
+    period_short: int,
+    period_long: int,
+    upcoming_float: float,
+) -> str:
+    low_count = sum(1 for item in ratios if item == WARMUP_LOW)
+    high_count = sum(1 for item in ratios if item == WARMUP_HIGH)
+    if ratios and ratios[0] == WARMUP_LOW:
+        shape = f"{low_count} older at {WARMUP_LOW} then {high_count} recent at {WARMUP_HIGH}"
+    else:
+        shape = f"{high_count} older at {WARMUP_HIGH} then {low_count} recent at {WARMUP_LOW}"
+    return (
+        f"{len(ratios)} setup ticks per pair for {len(pairs)} pairs; "
+        f"ts prefix {SETUP_TS_PREFIX}; periods {period_short}/{period_long}; "
+        f"{shape}; first offline ratio {upcoming_float} completes the window"
+    )
+
+
+def seed_warmup(storage: Storage, loaded: object) -> str:
+    """Insert setup ticks only. The engine decides the open from this history.
+
+    Rows use the ``setup:`` timestamp prefix. No orders and no trades are written.
+    """
+    pairs = tuple(loaded.contract_pairs)
+    period_short = int(loaded.period_short)
+    period_long = int(loaded.period_long)
+    ratios = warmup_history(period_short, period_long)
+    upcoming, upcoming_float = _upcoming_ratio()
+    _assert_long_open(pairs, ratios, period_short, period_long, upcoming, upcoming_float)
+    for pair in pairs:
+        for index, ratio in enumerate(ratios):
+            storage.insert_tick(
+                ts=f"{SETUP_TS_PREFIX}{index:04d}",
+                pair=pair.name,
+                leading_symbol=pair.leading_leg.symbol,
+                trailing_symbol=pair.trailing_leg.symbol,
+                leading_price=float(ratio) * 100000.0,
+                trailing_price=100000.0,
+                ratio=float(ratio),
+            )
+    storage.commit()
+    window = max(period_short, period_long)
+    for pair in pairs:
+        stored = storage.pair_ratios(pair.name, window)
+        _assert_long_open(
+            (pair,),
+            stored,
+            period_short,
+            period_long,
+            upcoming,
+            upcoming_float,
+        )
+    return _warmup_summary(pairs, ratios, period_short, period_long, upcoming_float)
+
+
+def cmd_seed_warmup(args: argparse.Namespace) -> None:
+    config_path = Path(args.config)
+    db_path = Path(args.db)
+    repo = Path(args.repo)
+    refuse_inside_repo(db_path, repo)
+    try:
+        loaded = load_config(config_path)
+    except ConfigError as exc:
+        raise SystemExit(f"warmup seed config did not load: {exc}") from exc
+    if db_path.exists():
+        db_path.unlink()
+    for suffix in ("-wal", "-shm"):
+        extra = Path(str(db_path) + suffix)
+        if extra.exists():
+            extra.unlink()
+    storage = Storage(db_path)
+    try:
+        summary = seed_warmup(storage, loaded)
+        storage.conn.execute("PRAGMA wal_checkpoint(FULL)")
+        storage.commit()
+    finally:
+        storage.close()
+    print(summary)
+
+
 def cmd_pair_rows(args: argparse.Namespace) -> None:
     config_path = Path(args.config)
     db_path = Path(args.db)
@@ -292,7 +450,7 @@ def cmd_pair_rows(args: argparse.Namespace) -> None:
             counts = _pair_counts(conn)
             emit(
                 True,
-                "pair tags on ticks, trades, and orders: "
+                "pair tags on engine ticks, trades, and orders (setup warmup ticks excluded): "
                 + ", ".join(f"{table} {counts[table]}" for table in ("ticks", "trades", "orders")),
             )
         lot_problems = _gold_lot_problems(conn, by_name[GOLD])
@@ -318,7 +476,10 @@ def _pair_counts(conn: sqlite3.Connection) -> dict[str, str]:
     for table in ("ticks", "trades", "orders"):
         parts = []
         for name in EXAMPLE_ORDER:
-            count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE pair = ?", (name,)).fetchone()
+            count = conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE pair = ? AND {ENGINE_TS_SQL}",
+                (name,),
+            ).fetchone()
             parts.append(f"{name}={int(count[0])}")
         found[table] = " ".join(parts)
     return found
@@ -339,7 +500,9 @@ def _pair_tag_problems(conn: sqlite3.Connection, by_name: dict[str, object]) -> 
     for pair in by_name.values():
         order_pair[(pair.leading_leg.symbol, "leading")] = pair.name
         order_pair[(pair.trailing_leg.symbol, "trailing")] = pair.name
-    for row in conn.execute("SELECT pair, leading_symbol, trailing_symbol FROM ticks"):
+    for row in conn.execute(
+        f"SELECT pair, leading_symbol, trailing_symbol FROM ticks WHERE {ENGINE_TS_SQL}"
+    ):
         pair = row["pair"]
         key = (row["leading_symbol"], row["trailing_symbol"])
         expected = symbol_pair.get(key)
@@ -349,7 +512,7 @@ def _pair_tag_problems(conn: sqlite3.Connection, by_name: dict[str, object]) -> 
             problems.append(f"tick symbols {key} are not a configured pair (pair={pair})")
         elif pair != expected:
             problems.append(f"tick symbols {key} tagged {pair}, expected {expected}")
-    for row in conn.execute("SELECT pair, leg, symbol FROM orders"):
+    for row in conn.execute(f"SELECT pair, leg, symbol FROM orders WHERE {ENGINE_TS_SQL}"):
         pair = row["pair"]
         key = (row["symbol"], row["leg"])
         expected = order_pair.get(key)
@@ -360,7 +523,9 @@ def _pair_tag_problems(conn: sqlite3.Connection, by_name: dict[str, object]) -> 
         elif pair != expected:
             problems.append(f"order {key} tagged {pair}, expected {expected}")
     seen: set[str] = set()
-    for row in conn.execute("SELECT pair, leading_lots, trailing_lots FROM trades"):
+    for row in conn.execute(
+        f"SELECT pair, leading_lots, trailing_lots FROM trades WHERE {ENGINE_TS_SQL}"
+    ):
         pair = row["pair"]
         if pair is None or str(pair).strip() == "":
             problems.append("a trade has no pair")
@@ -378,7 +543,10 @@ def _pair_tag_problems(conn: sqlite3.Connection, by_name: dict[str, object]) -> 
                 f"expected {owner.leading_leg.lots}/{owner.trailing_leg.lots}"
             )
     for table in ("ticks", "orders"):
-        present = {str(row["pair"]) for row in conn.execute(f"SELECT DISTINCT pair FROM {table}")}
+        present = {
+            str(row["pair"])
+            for row in conn.execute(f"SELECT DISTINCT pair FROM {table} WHERE {ENGINE_TS_SQL}")
+        }
         missing = [name for name in EXAMPLE_ORDER if name not in present]
         if missing:
             problems.append(f"{table} missing pair {missing}")
@@ -392,7 +560,7 @@ def _gold_lot_problems(conn: sqlite3.Connection, gold: object) -> list[str]:
     if "orders" not in _table_names(conn):
         return ["orders table is missing"]
     rows = conn.execute(
-        "SELECT leg, volume, symbol FROM orders WHERE pair = ?",
+        f"SELECT leg, volume, symbol FROM orders WHERE pair = ? AND {ENGINE_TS_SQL}",
         (gold.name,),
     ).fetchall()
     if not rows:
@@ -472,6 +640,7 @@ def _run_night(loaded: object, moment: datetime, db_path: Path, repo: Path, labe
 
     storage = Storage(db_path)
     try:
+        seed_warmup(storage, loaded)
         engine = Engine(
             storage=storage,
             market=OfflineFeed(loaded.contract_pairs, 0.0),
@@ -497,7 +666,8 @@ def _run_night(loaded: object, moment: datetime, db_path: Path, repo: Path, labe
         emit(
             True,
             f"night session {label} {stamp}: {GOLD} and {SILVER} traded inside "
-            f"{NIGHT_WINDOW[0]}-{NIGHT_WINDOW[1]}; {LITHIUM} and {SILICON} held with no rows",
+            f"{NIGHT_WINDOW[0]}-{NIGHT_WINDOW[1]}; {LITHIUM} and {SILICON} held with no "
+            "engine rows (setup warmup ticks excluded)",
         )
 
 
@@ -506,7 +676,7 @@ def _night_rows(db_path: Path) -> list[str]:
     try:
         problems: list[str] = []
         for table in ("ticks", "trades", "orders"):
-            rows = conn.execute(f"SELECT pair FROM {table}").fetchall()
+            rows = conn.execute(f"SELECT pair FROM {table} WHERE {ENGINE_TS_SQL}").fetchall()
             pairs = [row[0] for row in rows]
             for name in NIGHT_PAIRS:
                 if name not in pairs:
@@ -936,6 +1106,12 @@ def _parser() -> argparse.ArgumentParser:
 
     migration = sub.add_parser("migration", parents=[common])
     migration.set_defaults(func=cmd_migration)
+
+    seed = sub.add_parser("seed-warmup")
+    seed.add_argument("--config", required=True)
+    seed.add_argument("--db", required=True)
+    seed.add_argument("--repo", required=True)
+    seed.set_defaults(func=cmd_seed_warmup)
 
     dashboard = sub.add_parser("dashboard", parents=[common])
     dashboard.add_argument("--url", required=True)

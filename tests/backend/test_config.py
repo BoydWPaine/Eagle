@@ -25,6 +25,8 @@ def test_example_config_loads_boyds_pairs():
     assert loaded.live_trading_confirmed is False
     assert loaded.poll_interval_seconds == 4
     assert loaded.order_type == "limit"
+    assert loaded.period_short == 13
+    assert loaded.period_long == 34
     assert loaded.db_path == "eagle.sqlite3"
     assert loaded.tqsdk.user == "YOUR_TQ_USER"
     assert "YOUR_" in loaded.tqsdk.password
@@ -192,6 +194,8 @@ contract_pairs:
     assert loaded.live_trading_confirmed is False
     assert loaded.order_type == "limit"
     assert loaded.poll_interval_seconds == 5
+    assert loaded.period_short == 13
+    assert loaded.period_long == 34
     assert loaded.contract_pairs[0].price_ratio.close_target == 0.9002
     assert not hasattr(loaded, "dashboard")
     assert loaded.sessions.enforce is True

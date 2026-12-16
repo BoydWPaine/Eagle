@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
-from tests.backend.support import pair
+from tests.backend.support import pair, prime
 
 from eagle.engine import IDLE_CHECK_SECONDS, Engine
 from eagle.execution import PaperExecutor
@@ -334,6 +334,7 @@ def test_enforce_false_polls_outside_a_session(tmp_path):
         clock=lambda: _at(12, 0, 0),
         sleeper=slept.append,
         ignore_sessions=True,
+        **prime(storage, SPEC, "long"),
     )
     try:
         engine.run(max_polls=1)

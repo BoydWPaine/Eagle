@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
+from tests.backend.support import prime
 
 from eagle.config import (
     ConfigError,
@@ -155,6 +156,7 @@ def _trade(tmp_path, fees: FeesConfig, moments: list[datetime], prices: list[flo
     storage = Storage(tmp_path / "eagle.sqlite3")
     pending = iter(moments)
     spec = _contract(fees)
+    side = "long" if prices[0] / 100000 < spec.price_ratio.open_low else "short"
     engine = Engine(
         storage=storage,
         market=object(),
@@ -162,6 +164,7 @@ def _trade(tmp_path, fees: FeesConfig, moments: list[datetime], prices: list[flo
         pairs=(spec,),
         order_type="limit",
         clock=lambda: next(pending),
+        **prime(storage, spec, side),
     )
     for price in prices:
         engine.step(_quotes(price))
@@ -330,6 +333,7 @@ def test_example_pair_fees_are_used_on_open_and_close(tmp_path):
         pairs=(lithium,),
         order_type=loaded.order_type,
         clock=lambda: when,
+        **prime(storage, lithium, "long"),
     )
 
     def _at(symbol: str, price: float) -> LegQuote:
@@ -394,6 +398,8 @@ def test_live_mode_rebuild_keeps_pairs():
     switched = _with_mode(loaded, "live")
     assert switched.mode == "live"
     assert switched.contract_pairs == loaded.contract_pairs
+    assert switched.period_short == loaded.period_short
+    assert switched.period_long == loaded.period_long
     by_name = {pair.name: pair for pair in switched.contract_pairs}
     lithium = by_name["Lithium(GFEX.li2706/GFEX.lc2705)"]
     silicon = by_name["Silicon(GFEX.ps2702/GFEX.si2702)"]

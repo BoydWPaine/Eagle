@@ -32,6 +32,11 @@ order_wait_s: 2
 # Ticks through the book on the first send. A retry uses twice this many.
 slippage_ticks: 2
 
+# Simple moving averages of each pair's price ratio. Both must confirm an open.
+# One point is one poll of that pair. The current poll is included. Integers >= 1.
+period_short: 13
+period_long: 34
+
 market:
   poll_interval_seconds: 4
 
@@ -60,6 +65,8 @@ dashboard:
   poll_interval_seconds: 60
 
 # Each pair runs its own strategy and position. ratio = leading last / trailing last.
+# An open also needs both moving averages on that side of the threshold, with the
+# short average on the correct side of the long average. See period_short.
 # ratio > open_high sells the leading leg and buys the trailing leg.
 # ratio < open_low buys the leading leg and sells the trailing leg.
 # KQ.m@... symbols are valid leg symbols. tick_size is stored and not used in pricing.

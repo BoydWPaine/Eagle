@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-from tests.backend.support import pair
+from tests.backend.support import LONG_HISTORY, pair, prime
 
 from eagle.engine import Engine
 from eagle.execution import ExecutionError, FillReport, OrderReport, PaperExecutor
@@ -30,8 +30,9 @@ def _quotes(leading: float, trailing: float = 100000, spec=SPEC) -> dict[str, Le
     }
 
 
-def _engine(tmp_path, order_type="limit", spec=SPEC):
+def _engine(tmp_path, order_type="limit", spec=SPEC, ready: str | None = None):
     storage = Storage(tmp_path / "eagle.sqlite3")
+    periods = {} if ready is None else prime(storage, spec, ready)
     engine = Engine(
         storage=storage,
         market=object(),
@@ -39,6 +40,7 @@ def _engine(tmp_path, order_type="limit", spec=SPEC):
         pairs=(spec,),
         order_type=order_type,
         clock=lambda: WHEN,
+        **periods,
     )
     return storage, engine
 
@@ -48,7 +50,7 @@ def _action(engine: Engine, quotes: dict[str, LegQuote], name: str = NAME) -> st
 
 
 def test_open_hold_and_close_round_trip(tmp_path):
-    storage, engine = _engine(tmp_path)
+    storage, engine = _engine(tmp_path, ready="long")
     try:
         assert _action(engine, _quotes(80000)) == "open"
         assert _action(engine, _quotes(88000)) == "hold"
@@ -57,11 +59,12 @@ def test_open_hold_and_close_round_trip(tmp_path):
         assert engine.position_for(NAME) is None
 
         ticks = storage.rows("ticks")
-        assert [row["ratio"] for row in ticks] == [0.8, 0.88, 0.9, 0.9]
-        assert ticks[0]["pair"] == NAME
-        assert ticks[0]["leading_symbol"] == "GFEX.li2706"
-        assert ticks[0]["trailing_symbol"] == "GFEX.lc2705"
-        assert ticks[0]["ts"] == "2026-12-08T02:00:00+00:00"
+        polls = ticks[len(LONG_HISTORY) :]
+        assert [row["ratio"] for row in polls] == [0.8, 0.88, 0.9, 0.9]
+        assert polls[0]["pair"] == NAME
+        assert polls[0]["leading_symbol"] == "GFEX.li2706"
+        assert polls[0]["trailing_symbol"] == "GFEX.lc2705"
+        assert polls[0]["ts"] == "2026-12-08T02:00:00+00:00"
 
         trades = storage.rows("trades")
         assert [(row["event"], row["side"], row["pnl"]) for row in trades] == [
@@ -85,7 +88,7 @@ def test_open_hold_and_close_round_trip(tmp_path):
 
 
 def test_short_open_and_no_second_open_while_in_position(tmp_path):
-    storage, engine = _engine(tmp_path)
+    storage, engine = _engine(tmp_path, ready="short")
     try:
         assert _action(engine, _quotes(96000)) == "open"
         assert _action(engine, _quotes(97000)) == "hold"
@@ -116,7 +119,7 @@ def test_flat_band_and_exact_open_boundaries_do_not_trade(tmp_path):
 
 
 def test_close_includes_tolerance_boundary_and_holds_just_outside(tmp_path):
-    storage, engine = _engine(tmp_path)
+    storage, engine = _engine(tmp_path, ready="long")
     try:
         assert _action(engine, _quotes(80000)) == "open"
         assert _action(engine, _quotes(90220)) == "hold"
@@ -167,7 +170,7 @@ def test_restored_open_position_is_not_opened_again(tmp_path):
 
 
 def test_market_orders_store_a_null_price(tmp_path):
-    storage, engine = _engine(tmp_path, order_type="market")
+    storage, engine = _engine(tmp_path, order_type="market", ready="long")
     try:
         assert _action(engine, _quotes(80000)) == "open"
         prices = [row["price"] for row in storage.rows("orders")]
@@ -179,7 +182,7 @@ def test_market_orders_store_a_null_price(tmp_path):
 
 def test_main_contract_without_underlying_does_not_open(tmp_path):
     spec = pair(leading="KQ.m@GFEX.li", trailing="KQ.m@GFEX.lc")
-    storage, engine = _engine(tmp_path, spec=spec)
+    storage, engine = _engine(tmp_path, spec=spec, ready="long")
     try:
         quotes = {
             "KQ.m@GFEX.li": _quote("KQ.m@GFEX.li", "KQ.m@GFEX.li", 80000),
@@ -188,7 +191,7 @@ def test_main_contract_without_underlying_does_not_open(tmp_path):
         assert _action(engine, quotes, spec.name) == "error"
         assert storage.rows("trades") == []
         assert storage.rows("orders") == []
-        assert len(storage.rows("ticks")) == 1
+        assert len(storage.rows("ticks")) == len(LONG_HISTORY) + 1
         assert engine.position_for(spec.name) is None
     finally:
         storage.close()
@@ -214,6 +217,7 @@ def test_partial_fill_does_not_change_position(tmp_path):
         pairs=(SPEC,),
         order_type="limit",
         clock=lambda: WHEN,
+        **prime(storage, SPEC, "long"),
     )
     try:
         assert _action(engine, _quotes(80000)) == "incomplete"
