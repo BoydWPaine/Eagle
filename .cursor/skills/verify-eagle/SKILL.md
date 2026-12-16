@@ -102,7 +102,8 @@ that only contains `eagle/dashboard/` is not the engine.
 Ready signal for the engine: the process is still running with no `Traceback`
 in its log, or it exits 0 with no traceback (a finished backtest). With no
 temp config, that wait is about 8 seconds. With a temp config, keep the
-process until `ticks` and `trades` both have rows, or until
+process until engine `ticks` and `trades` both have rows (`setup:` warmup
+ticks do not count), or until
 `min(90, max(12, ceil(poll_interval_seconds) * 2 + 20))` seconds. The offline
 feed sleeps `market.poll_interval_seconds` before the first quote. This start
 passes `--ignore-sessions`, so the wait still reaches ticks and trades when
@@ -170,14 +171,25 @@ Drive with real commands, not a description of them.
   started (`--mode sim --ignore-sessions`) and `<evidence>/eagle.sqlite3`
   from the temp config. It stops that
   engine pid, then opens the file with Python's `sqlite3` (the stdlib, not
-  the `sqlite3` binary) and counts rows in `ticks` and `trades`. The line
-  reports both counts. `PASS` only when both are greater than zero. A missing
-  file, a missing table, or a zero count is a `FAIL`, including the poll
-  interval and why a longer run or different `price_ratio` thresholds would be
-  needed. The harness does not insert rows, does not change thresholds, and
-  does not read `config.example.yaml`'s original `storage.db_path` or any
-  other database in the checkout (including `data/eagle.sqlite3` and
-  dashboard fixtures). If either required file is absent, the step prints
+  the `sqlite3` binary) and counts rows in `ticks` and `trades`. Rows whose
+  `ts` starts with `setup:` are warmup history and are not counted. The line
+  reports both engine counts. `PASS` only when both are greater than zero. A
+  missing file, a missing table, or a zero engine count is a `FAIL`, including
+  the poll interval and the moving-average open rule. Before that sim starts,
+  the harness stores one tick short of `max(period_short, period_long)` per
+  pair in the evidence database. Those rows use the `setup:` timestamp prefix,
+  the pair's own symbols, and ratios the engine will reload. The first offline
+  quote is 0.80. It completes the window. A flat pair opens `long_leading`
+  only when the ratio, MA(short), and MA(long) are all below `open_low` and
+  MA(short) is above MA(long). It opens `short_leading` only when the ratio
+  and both averages are above `open_high` and MA(short) is below MA(long).
+  The offline quotes stay at or below 0.90, so these opens are the long side.
+  The seeded shape is older 0.5 then recent 0.75,
+  which confirms that open for every example pair. The harness does not insert
+  orders or trades, does not change thresholds or the periods, and does not
+  read `config.example.yaml`'s original `storage.db_path` or any other
+  database in the checkout (including `data/eagle.sqlite3` and dashboard
+  fixtures). If either required file is absent, the step prints
   `not present on this ref`.
 - Session gating runs when `eagle/__main__.py`, `eagle/sessions.py`, and
   `config.example.yaml` are in the tree. It writes a second temp config,
@@ -241,18 +253,20 @@ file prints `not present on this ref` for each of those lines.
   loader: a duplicate pair name, `open_high` equal to `open_low`, leading
   `lots: 0`, and a file with no `contract_pairs` key. Credential fields in
   those files are `blank`.
-- The sim database from the trade-history run has `ticks`, `trades`, and
-  `orders` rows for every pair. A row's `pair` matches the pair that owns
-  its symbols (and, for a trade, that pair's lot sizes). No row has a blank
-  pair or some other name.
+- The sim database from the trade-history run has engine-written `ticks`,
+  `trades`, and `orders` rows for every pair. A row's `pair` matches the pair
+  that owns its symbols (and, for a trade, that pair's lot sizes). No engine
+  row has a blank pair or some other name. `setup:` warmup ticks are not
+  counted as those rows.
 - Gold orders are 1 lot on the leading leg and 1 lot on the trailing leg.
 - Per-pair sessions use the example windows. Gold and silver include
   `21:00:00`–`02:30:00`. Lithium and silicon use the day windows only. The
   engine's `clock` argument pins the instant, so the result does not depend
   on the wall clock. Friday 23:30 Beijing and Saturday 01:00 Beijing are
-  both inside that night window: gold and silver write ticks, trades, and
-  orders, and lithium and silicon write none. There is no clock env var.
-  `--ignore-sessions` is not passed.
+  both inside that night window. The harness seeds the same warmup ticks,
+  then runs one poll. Gold and silver write engine ticks, trades, and
+  orders. Lithium and silicon write none. `setup:` rows are excluded from
+  that count. There is no clock env var. `--ignore-sessions` is not passed.
 - A pre-pair SQLite file (the schema from before `pair` columns, including
   the `fees` column) is opened with `Storage`, which is what the engine
   opens on startup and where the migration runs. Rows are tagged
@@ -282,8 +296,10 @@ A full run stores `verify.log`, pip logs, `pids`, and, when those steps
 actually run, engine and dashboard logs, `eagle-help.txt`, `dashboard.url`,
 and `dashboard.png`. When the sim config step runs, the directory also keeps
 `sim.config.yaml` (credential fields set to `blank`, example secrets not
-copied), `sim.poll`, `engine.pid`, `engine.log`, and `eagle.sqlite3` plus any
-sqlite wal or shm files the engine left. When the session-gating steps run,
+copied), `sim.poll`, `warmup-seed.txt`, `engine.pid`, `engine.log`, and
+`eagle.sqlite3` plus any sqlite wal or shm files the engine left. The
+database may contain `setup:` warmup ticks the harness stored before start.
+Those are not engine output. When the session-gating steps run,
 the directory also keeps `session-idle.config.yaml`, `session-idle.meta`,
 `session-idle.log`, `session-idle.pid`, `session-idle.sqlite3` (plus wal or
 shm if the engine created them), and `session-live.log`. When the multi-pair
