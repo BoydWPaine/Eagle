@@ -15,6 +15,7 @@ import pandas as pd
 import plotly.graph_objects as go
 
 from eagle.dashboard.time import format_beijing, parse_utc
+from eagle.strategy import DEFAULT_PERIOD_LONG, DEFAULT_PERIOD_SHORT
 
 # Open long_leading, open short_leading, and close are distinct.
 _MARKERS = (
@@ -22,6 +23,10 @@ _MARKERS = (
     ("open", "short_leading", "open short_leading", "triangle-down", "red"),
     ("close", None, "close", "x", "black"),
 )
+
+# Distinct from the purple price-ratio line and the green/red thresholds.
+MA_SHORT_COLOR = "#1f77b4"
+MA_LONG_COLOR = "#ff7f0e"
 
 # Time, ratio (y, six decimals), leading leg, trailing leg.
 _LINE_HOVER = "%{customdata[0]}<br>%{y}<br>%{customdata[1]}<br>%{customdata[2]}<extra></extra>"
@@ -59,8 +64,10 @@ def ratio_figure(
     open_low: float,
     close_target: float,
     open_high: float,
+    period_short: int = DEFAULT_PERIOD_SHORT,
+    period_long: int = DEFAULT_PERIOD_LONG,
 ) -> go.Figure:
-    """Price-ratio line for one pair, with that pair's threshold lines."""
+    """Price-ratio line for one pair, with moving averages and thresholds."""
     fig = go.Figure()
     xs, ys, labels = _point_columns(ticks)
     fig.add_trace(
@@ -74,6 +81,13 @@ def ratio_figure(
             customdata=labels,
             hovertemplate=_LINE_HOVER,
         )
+    )
+    _add_moving_averages(
+        fig,
+        ticks,
+        xs,
+        period_short=period_short,
+        period_long=period_long,
     )
     _add_trade_markers(fig, ticks, trades)
     thresholds = (
@@ -93,6 +107,7 @@ def ratio_figure(
             annotation_font_color=line_color,
         )
     fig.update_layout(
+        height=640,
         margin={"l": 56, "r": 16, "t": 28, "b": 56},
         legend={
             "orientation": "h",
@@ -120,6 +135,56 @@ def ratio_figure(
     )
     fig.update_yaxes(showgrid=True, title_text=None, hoverformat=".6f")
     return fig
+
+
+def _add_moving_averages(
+    fig: go.Figure,
+    ticks: pd.DataFrame,
+    xs: list[int],
+    *,
+    period_short: int,
+    period_long: int,
+) -> None:
+    """Overlay SMA(period_short) and SMA(period_long) of the price ratio.
+
+    Each average starts once ``period`` points exist (``min_periods=period``).
+    Hover stays on the price-ratio line and the trade markers.
+    """
+    if not xs:
+        return
+    ratios = ticks["ratio"] if "ratio" in ticks.columns else pd.Series(dtype=float)
+    for period, color in (
+        (period_short, MA_SHORT_COLOR),
+        (period_long, MA_LONG_COLOR),
+    ):
+        fig.add_trace(
+            go.Scatter(
+                x=xs,
+                y=_sma(ratios, period),
+                mode="lines",
+                name=f"MA({period})",
+                line={"color": color, "width": 2},
+                hoverinfo="skip",
+            )
+        )
+
+
+def _sma(ratios: pd.Series, period: int) -> list[float | None]:
+    averaged = (
+        pd.to_numeric(ratios, errors="coerce").rolling(window=period, min_periods=period).mean()
+    )
+    values: list[float | None] = []
+    for value in averaged.tolist():
+        if value is None:
+            values.append(None)
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            values.append(None)
+            continue
+        values.append(number if math.isfinite(number) else None)
+    return values
 
 
 def _point_columns(ticks: pd.DataFrame) -> tuple[list[int], list[object], list[list[str]]]:

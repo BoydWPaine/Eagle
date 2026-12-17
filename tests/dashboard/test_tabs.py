@@ -6,9 +6,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import plotly.graph_objects as go
+import pytest
 
 from eagle.config import ContractLeg, ContractPair, LegFees, PriceRatio
-from eagle.dashboard.app import build_pair_view, create_app
+from eagle.dashboard.app import about_dialog_visible, build_pair_view, create_app, software_version
 from eagle.dashboard.data import (
     DashboardConfig,
     load_config,
@@ -16,7 +17,7 @@ from eagle.dashboard.data import (
     load_trades,
     trades_to_records,
 )
-from eagle.dashboard.figures import format_threshold
+from eagle.dashboard.figures import MA_LONG_COLOR, MA_SHORT_COLOR, format_threshold
 from eagle.dashboard.seed import GOLD_PAIR, LITHIUM_PAIR
 from eagle.dashboard.time import format_beijing
 from eagle.sessions import SessionsConfig
@@ -220,10 +221,187 @@ def test_threshold_caption_uses_four_decimals_per_pair(tmp_path: Path) -> None:
         "Thresholds open_low 0.9950 · close_target 1.0025 · open_high 1.0075",
     ]
     text = " ".join(_strings(app.layout))
-    assert "refresh 2000 ms" in text
+    refresh = _find(app.layout, "refresh-ms")
+    assert refresh.children == "2000 ms"
+    assert "read-only" in text
     assert "Database read failed" in text
     assert "Position flat" in text
     assert [tab.label for tab in _tab_list(app)] == [LITHIUM_PAIR, GOLD_PAIR]
+
+
+def test_header_drops_the_subtitle_and_emphasizes_refresh_ms() -> None:
+    app = create_app(load_config(FIXTURE_CONFIG), now=_MONDAY_MORNING)
+    text = " ".join(_strings(app.layout))
+    assert "Price ratio by contract pair" not in text
+    refresh = _find(app.layout, "refresh-ms")
+    assert refresh.children == "2000 ms"
+    assert refresh.style["fontWeight"] == "700"
+    assert refresh.style["color"] == "#1565c0"
+    assert "refresh" in text
+    assert "read-only" in text
+    assert _find(app.layout, "about-open").children == "About"
+
+
+def test_about_dialog_summarizes_the_strategy_and_shows_version() -> None:
+    app = create_app(load_config(FIXTURE_CONFIG), now=_MONDAY_MORNING)
+    dialog = _find(app.layout, "about-dialog")
+    assert dialog.style["display"] == "none"
+    text = " ".join(_strings(dialog))
+    assert "multi-pair futures price-ratio arbitrage" in text
+    assert "opens long_leading" in text
+    assert "price_ratio, MA(PERIOD_SHORT), and MA(PERIOD_LONG) are all < open_low" in text
+    assert "MA(PERIOD_SHORT) > MA(PERIOD_LONG)" in text
+    assert "opens short_leading" in text
+    assert "are all > open_high" in text
+    assert "MA(PERIOD_SHORT) < MA(PERIOD_LONG)" in text
+    assert "max(PERIOD_SHORT, PERIOD_LONG)" in text
+    assert "closes at close_target" in text
+    assert "slippage-aware limit orders" in text
+    assert "gated to the session" in text
+    assert _find(dialog, "about-close").children == "Close"
+    assert _find(dialog, "about-version").children == "1.0.23"
+    assert _find(dialog, "about-version").children == software_version()
+    assert about_dialog_visible("about-open") is True
+    assert about_dialog_visible("about-close") is False
+    assert about_dialog_visible(None) is False
+
+
+def test_software_version_uses_a_higher_pr_or_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import eagle.dashboard.app as dashboard_app
+
+    class Result:
+        def __init__(self, code: int, stdout: str) -> None:
+            self.returncode = code
+            self.stdout = stdout
+
+    def fake_run(_command, **_kwargs):
+        return Result(0, "older (#21)\nMerge pull request #22 from somewhere\nlater (#24)\n")
+
+    monkeypatch.setattr(dashboard_app.subprocess, "run", fake_run)
+    assert software_version() == "1.0.24"
+
+    monkeypatch.setattr(
+        dashboard_app.subprocess,
+        "run",
+        lambda *_args, **_kwargs: Result(0, "Add moving-average open conditions (#21)\n"),
+    )
+    assert software_version() == "1.0.23"
+
+    def broken(*_args, **_kwargs):
+        raise OSError("no git")
+
+    monkeypatch.setattr(dashboard_app.subprocess, "run", broken)
+    assert software_version() == "1.0.23"
+
+    monkeypatch.setattr(
+        dashboard_app.subprocess,
+        "run",
+        lambda *_args, **_kwargs: Result(128, ""),
+    )
+    assert software_version() == "1.0.23"
+
+
+def test_pair_status_items_share_one_line() -> None:
+    config = load_config(FIXTURE_CONFIG)
+    app = create_app(config, now=_MONDAY_MORNING)
+    tab = {item.value: item for item in _tab_list(app)}[LITHIUM_PAIR]
+    status = _find(tab, {"type": "status", "pair": LITHIUM_PAIR})
+    assert len(status.children) == 1
+    line = status.children[0]
+    assert line.style["whiteSpace"] == "pre"
+    parts = line.children.split("\u00a0" * 4)
+    assert len(parts) == 5
+    assert parts[0].startswith("Leading ")
+    assert parts[1].startswith("Trailing ")
+    assert parts[2].startswith("Price ratio ")
+    assert parts[3].startswith("Position ")
+    assert parts[4].startswith("Session ")
+    assert "\n" not in line.children
+
+
+def test_database_error_stays_above_the_single_status_line(tmp_path: Path) -> None:
+    config = DashboardConfig(
+        db_path=tmp_path / "missing.db",
+        poll_interval_ms=2000,
+        pairs=(_pair(LITHIUM_PAIR, "GFEX.li2706", "GFEX.lc2705", 0.85, 0.95, 0.9),),
+    )
+    view = build_pair_view(config, config.pairs[0], now=_MONDAY_MORNING)
+    status = view["status"]
+    assert len(status) == 2
+    assert str(status[0].children).startswith("Database read failed")
+    parts = str(status[1].children).split("\u00a0" * 4)
+    assert [part.split()[0] for part in parts] == [
+        "Leading",
+        "Trailing",
+        "Price",
+        "Position",
+        "Session",
+    ]
+
+
+def test_price_ratio_chart_is_640px_with_both_moving_averages() -> None:
+    config = load_config(FIXTURE_CONFIG)
+    app = create_app(config, now=_MONDAY_MORNING)
+    for tab, pair in zip(_tab_list(app), config.pairs, strict=True):
+        graph = _find(tab, {"type": "ratio-chart", "pair": pair.name})
+        assert graph.style["height"] == "640px"
+        figure = _figure(graph)
+        assert figure.layout.height == 640
+        lines = [trace for trace in figure.data if trace.mode == "lines"]
+        assert [trace.name for trace in lines[:3]] == ["price ratio", "MA(13)", "MA(34)"]
+        assert lines[1].line.color == MA_SHORT_COLOR
+        assert lines[2].line.color == MA_LONG_COLOR
+        assert len(_finite_y(lines[1].y)) >= 2
+        assert len(_finite_y(lines[2].y)) >= 2
+        assert len(_finite_y(lines[0].y)) >= 34
+
+
+def test_thresholds_line_legend_uses_configured_periods(tmp_path: Path) -> None:
+    config = DashboardConfig(
+        db_path=tmp_path / "missing.db",
+        poll_interval_ms=60000,
+        pairs=(_pair(LITHIUM_PAIR, "GFEX.li2706", "GFEX.lc2705", 0.85, 0.95, 0.9),),
+        period_short=5,
+        period_long=8,
+    )
+    app = create_app(config, now=_MONDAY_MORNING)
+    tab = _tab_list(app)[0]
+    paragraph = next(
+        item
+        for item in _walk(tab)
+        if isinstance(getattr(item, "children", None), list)
+        and any(
+            isinstance(child, str) and str(child).startswith("Thresholds ")
+            for child in item.children
+        )
+    )
+    children = list(paragraph.children)
+    assert str(children[0]).startswith("Thresholds ")
+    assert children[-1] == "MA(8)"
+    assert "MA(5)" in children
+    swatches = [
+        child.style["background"]
+        for child in children
+        if not isinstance(child, str) and isinstance(getattr(child, "style", None), dict)
+    ]
+    assert swatches == [MA_SHORT_COLOR, MA_LONG_COLOR]
+    assert _find(app.layout, "refresh-ms").children == "60000 ms"
+
+
+def _finite_y(values) -> list[float]:
+    found: list[float] = []
+    for value in values:
+        if value is None:
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if number == number:
+            found.append(number)
+    return found
 
 
 def _pair(
