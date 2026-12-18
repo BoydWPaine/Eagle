@@ -7,11 +7,14 @@ layer for frames.
 
 from __future__ import annotations
 
+import re
 import sqlite3
+import subprocess
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pandas as pd
-from dash import MATCH, Dash, Input, Output, State, dash_table, dcc, html
+from dash import MATCH, Dash, Input, Output, State, ctx, dash_table, dcc, html
 
 from eagle.config import ContractPair
 from eagle.dashboard.data import (
@@ -24,9 +27,24 @@ from eagle.dashboard.data import (
     trades_to_csv,
     trades_to_records,
 )
-from eagle.dashboard.figures import format_threshold, ratio_figure
+from eagle.dashboard.figures import MA_LONG_COLOR, MA_SHORT_COLOR, format_threshold, ratio_figure
 
-_GRAPH = {"height": "320px"}
+_GRAPH = {"height": "640px"}
+_REFRESH_MS_COLOR = "#1565c0"
+_FALLBACK_PR = 23
+_STATUS_GAP = "\u00a0" * 4
+_PR_IN_SUBJECT = re.compile(r"\(#(\d+)\)")
+_PR_IN_MERGE = re.compile(r"\bpull request #(\d+)\b", re.IGNORECASE)
+_ABOUT_SUMMARY = (
+    "Eagle is a multi-pair futures price-ratio arbitrage system. "
+    "It opens long_leading when price_ratio, MA(PERIOD_SHORT), and MA(PERIOD_LONG) "
+    "are all < open_low and MA(PERIOD_SHORT) > MA(PERIOD_LONG). "
+    "It opens short_leading when price_ratio, MA(PERIOD_SHORT), and MA(PERIOD_LONG) "
+    "are all > open_high and MA(PERIOD_SHORT) < MA(PERIOD_LONG). "
+    "An open requires max(PERIOD_SHORT, PERIOD_LONG) polls. "
+    "It closes at close_target. "
+    "Orders are slippage-aware limit orders, and trading is gated to the session."
+)
 _CSS = """<style>
 .pair-panel { margin-top: 12px; }
 </style>"""
@@ -109,6 +127,15 @@ def create_app(config: DashboardConfig, *, now: datetime | None = None) -> Dash:
             trades = pd.DataFrame(columns=list(TRADE_COLUMNS))
         return dcc.send_string(trades_to_csv(trades), filename="eagle-trades.csv")
 
+    @app.callback(
+        Output("about-dialog", "style"),
+        Input("about-open", "n_clicks"),
+        Input("about-close", "n_clicks"),
+        prevent_initial_call=True,
+    )
+    def toggle_about(_open_clicks, _close_clicks):
+        return _about_style(open_=about_dialog_visible(ctx.triggered_id))
+
     return app
 
 
@@ -151,28 +178,25 @@ def build_pair_view(
         open_low=thresholds.open_low,
         close_target=thresholds.close_target,
         open_high=thresholds.open_high,
+        period_short=config.period_short,
+        period_long=config.period_long,
     )
     return {
         "figure": figure,
         "records": records,
-        "status": [html.Div(line) for line in lines],
+        "status": _status_children(lines),
     }
 
 
 def _layout(config: DashboardConfig, views: dict[str, dict[str, object]]):
-    tabs = [_pair_tab(pair, views[pair.name]) for pair in config.pairs]
+    tabs = [
+        _pair_tab(pair, views[pair.name], config.period_short, config.period_long)
+        for pair in config.pairs
+    ]
     first = config.pairs[0].name if config.pairs else None
     return html.Div(
         [
-            html.H1("Eagle", style={"margin": "0 0 4px", "fontSize": "28px"}),
-            html.P(
-                "Price ratio by contract pair",
-                style={"margin": "0 0 4px", "color": "#444"},
-            ),
-            html.P(
-                f"refresh {config.poll_interval_ms} ms · read-only",
-                style={"margin": "0 0 12px", "color": "#444"},
-            ),
+            _header(config),
             dcc.Interval(id="refresh-interval", interval=config.poll_interval_ms),
             dcc.Tabs(
                 id="pair-tabs",
@@ -180,6 +204,7 @@ def _layout(config: DashboardConfig, views: dict[str, dict[str, object]]):
                 children=tabs,
                 style={"marginTop": "4px"},
             ),
+            _about_dialog(),
         ],
         style={
             "fontFamily": "Inter, Segoe UI, sans-serif",
@@ -191,14 +216,12 @@ def _layout(config: DashboardConfig, views: dict[str, dict[str, object]]):
     )
 
 
-def _pair_tab(pair: ContractPair, view: dict[str, object]):
-    ratio = pair.price_ratio
-    caption = (
-        "Thresholds "
-        f"open_low {format_threshold(ratio.open_low)} · "
-        f"close_target {format_threshold(ratio.close_target)} · "
-        f"open_high {format_threshold(ratio.open_high)}"
-    )
+def _pair_tab(
+    pair: ContractPair,
+    view: dict[str, object],
+    period_short: int,
+    period_long: int,
+):
     return dcc.Tab(
         label=pair.name,
         value=pair.name,
@@ -207,9 +230,15 @@ def _pair_tab(pair: ContractPair, view: dict[str, object]):
                 html.Div(
                     view["status"],
                     id={"type": "status", "pair": pair.name},
-                    style={**_CARD, "margin": "0 0 12px", "lineHeight": "1.5"},
+                    style={
+                        **_CARD,
+                        "margin": "0 0 8px",
+                        "padding": "6px 12px",
+                        "lineHeight": "1.3",
+                        "overflowX": "auto",
+                    },
                 ),
-                html.P(caption, style={"margin": "0 0 8px", "color": "#444"}),
+                _thresholds_line(pair, period_short, period_long),
                 html.Section(
                     [
                         html.H2(
@@ -265,6 +294,213 @@ def _pair_tab(pair: ContractPair, view: dict[str, object]):
             className="pair-panel",
         ),
     )
+
+
+def _header(config: DashboardConfig):
+    return html.Div(
+        [
+            html.Div(
+                [
+                    html.H1(
+                        "Eagle",
+                        style={"margin": "0", "fontSize": "28px", "lineHeight": "1.1"},
+                    ),
+                    html.P(
+                        [
+                            "refresh ",
+                            html.Span(
+                                f"{config.poll_interval_ms} ms",
+                                id="refresh-ms",
+                                style={"color": _REFRESH_MS_COLOR, "fontWeight": "700"},
+                            ),
+                            " · read-only",
+                        ],
+                        style={"margin": "2px 0 0", "color": "#444", "lineHeight": "1.2"},
+                    ),
+                ]
+            ),
+            html.Button(
+                "About",
+                id="about-open",
+                n_clicks=0,
+                style={
+                    "marginLeft": "auto",
+                    "height": "32px",
+                    "padding": "0 14px",
+                    "cursor": "pointer",
+                },
+            ),
+        ],
+        style={
+            "display": "flex",
+            "alignItems": "center",
+            "gap": "16px",
+            "margin": "0 0 8px",
+        },
+    )
+
+
+def _thresholds_line(pair: ContractPair, period_short: int, period_long: int):
+    ratio = pair.price_ratio
+    caption = (
+        "Thresholds "
+        f"open_low {format_threshold(ratio.open_low)} · "
+        f"close_target {format_threshold(ratio.close_target)} · "
+        f"open_high {format_threshold(ratio.open_high)}"
+    )
+    return html.P(
+        [
+            caption,
+            _ma_swatch(MA_SHORT_COLOR),
+            f"MA({period_short})",
+            _ma_swatch(MA_LONG_COLOR),
+            f"MA({period_long})",
+        ],
+        style={
+            "margin": "0 0 8px",
+            "color": "#444",
+            "display": "flex",
+            "alignItems": "center",
+            "flexWrap": "wrap",
+        },
+    )
+
+
+def _ma_swatch(color: str):
+    return html.Span(
+        style={
+            "display": "inline-block",
+            "width": "18px",
+            "height": "3px",
+            "background": color,
+            "margin": "0 6px 0 14px",
+            "verticalAlign": "middle",
+        }
+    )
+
+
+def _status_children(lines: list[str]) -> list:
+    """Keep a database error on its own row. The five status items share one line."""
+    errors = [line for line in lines if line.startswith("Database read failed")]
+    items = [line for line in lines if not line.startswith("Database read failed")]
+    children: list = [html.Div(line) for line in errors]
+    if items:
+        children.append(
+            html.Div(
+                _STATUS_GAP.join(items),
+                style={"whiteSpace": "pre", "margin": "0"},
+            )
+        )
+    return children
+
+
+def _about_dialog():
+    return html.Div(
+        html.Div(
+            [
+                html.Div(
+                    [
+                        html.H2(
+                            "About Eagle",
+                            id="about-title",
+                            style={"margin": "0", "fontSize": "20px"},
+                        ),
+                        html.Button(
+                            "Close",
+                            id="about-close",
+                            n_clicks=0,
+                            style={"height": "32px", "padding": "0 14px", "cursor": "pointer"},
+                        ),
+                    ],
+                    style={
+                        "display": "flex",
+                        "alignItems": "center",
+                        "justifyContent": "space-between",
+                        "gap": "12px",
+                    },
+                ),
+                html.P(
+                    _ABOUT_SUMMARY,
+                    style={"margin": "14px 0 0", "lineHeight": "1.5"},
+                ),
+                html.P(
+                    software_version(),
+                    id="about-version",
+                    style={"margin": "18px 0 0", "color": "#5c6570", "fontSize": "13px"},
+                ),
+            ],
+            id="about-card",
+            style={
+                "background": "#fff",
+                "color": "#1c1e21",
+                "borderRadius": "8px",
+                "maxWidth": "560px",
+                "width": "100%",
+                "padding": "20px 22px 16px",
+                "boxShadow": "0 12px 40px rgba(0, 0, 0, 0.18)",
+            },
+        ),
+        id="about-dialog",
+        role="dialog",
+        style=_about_style(open_=False),
+    )
+
+
+def _about_style(*, open_: bool) -> dict[str, str]:
+    return {
+        "display": "flex" if open_ else "none",
+        "position": "fixed",
+        "inset": "0",
+        "zIndex": "2000",
+        "background": "rgba(28, 30, 33, 0.45)",
+        "alignItems": "center",
+        "justifyContent": "center",
+        "padding": "24px",
+    }
+
+
+def about_dialog_visible(triggered_id: str | None) -> bool:
+    """The About button opens the dialog. Close dismisses it."""
+    return triggered_id == "about-open"
+
+
+def software_version() -> str:
+    """``1.0.N`` from the latest ``(#N)`` in git history, at least 1.0.23.
+
+    A checkout with no ``.git`` directory, or no higher pull request, stays
+    on the fallback so the dialog still renders.
+    """
+    return f"1.0.{_latest_pr_number()}"
+
+
+def _latest_pr_number() -> int:
+    numbers = _git_pr_numbers()
+    if not numbers:
+        return _FALLBACK_PR
+    return max(max(numbers), _FALLBACK_PR)
+
+
+def _git_pr_numbers() -> list[int]:
+    root = Path(__file__).resolve().parents[2]
+    try:
+        result = subprocess.run(
+            ["git", "log", "--format=%s", "-n", "500"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode != 0:
+        return []
+    numbers: list[int] = []
+    for line in result.stdout.splitlines():
+        numbers.extend(int(match) for match in _PR_IN_SUBJECT.findall(line))
+        numbers.extend(int(match) for match in _PR_IN_MERGE.findall(line))
+    return numbers
 
 
 def _filters(pair_name: str):

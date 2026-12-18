@@ -9,7 +9,13 @@ from datetime import datetime, timedelta
 import pandas as pd
 import pytest
 
-from eagle.dashboard.figures import format_leg_price, format_threshold, ratio_figure
+from eagle.dashboard.figures import (
+    MA_LONG_COLOR,
+    MA_SHORT_COLOR,
+    format_leg_price,
+    format_threshold,
+    ratio_figure,
+)
 from eagle.dashboard.time import format_beijing
 
 
@@ -245,6 +251,56 @@ def test_missing_leg_price_hover_is_not_nan() -> None:
     assert format_leg_price(None, None) == "—"
 
 
+def test_moving_average_lines_use_configured_periods() -> None:
+    ratios = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    ticks = pd.DataFrame(
+        {
+            "ts": [f"2026-03-02T0{index}:00:00Z" for index in range(len(ratios))],
+            "ratio": ratios,
+        }
+    )
+    trades = pd.DataFrame(columns=["ts", "event", "side", "ratio"])
+    fig = ratio_figure(
+        ticks,
+        trades,
+        open_low=0.85,
+        close_target=0.90,
+        open_high=0.95,
+        period_short=2,
+        period_long=4,
+    )
+    lines = [trace for trace in fig.data if trace.mode == "lines"]
+    assert [trace.name for trace in lines] == ["price ratio", "MA(2)", "MA(4)"]
+    assert lines[0].line.color == "#9467bd"
+    assert lines[1].line.color == MA_SHORT_COLOR
+    assert lines[2].line.color == MA_LONG_COLOR
+    assert MA_SHORT_COLOR not in {"#9467bd", "green", "red", "#444444"}
+    assert MA_LONG_COLOR not in {"#9467bd", "green", "red", "#444444"}
+    assert MA_SHORT_COLOR != MA_LONG_COLOR
+    assert _finite(lines[0].y) == ratios
+    # min_periods equals the period, so the first period-1 points are empty.
+    assert _finite(lines[1].y) == [1.5, 2.5, 3.5, 4.5, 5.5]
+    assert _finite(lines[2].y) == [2.5, 3.5, 4.5]
+    assert lines[1].hoverinfo == "skip"
+    assert lines[2].hoverinfo == "skip"
+    assert lines[0].hovertemplate == _LINE_HOVER
+    assert fig.layout.height == 640
+
+    short_only = ratio_figure(
+        ticks.iloc[:3],
+        trades,
+        open_low=0.85,
+        close_target=0.90,
+        open_high=0.95,
+        period_short=13,
+        period_long=34,
+    )
+    averages = [trace for trace in short_only.data if trace.name.startswith("MA(")]
+    assert [trace.name for trace in averages] == ["MA(13)", "MA(34)"]
+    assert _finite(averages[0].y) == []
+    assert _finite(averages[1].y) == []
+
+
 def test_empty_frames_still_draw_thresholds() -> None:
     ticks = pd.DataFrame(columns=["ts", "ratio"])
     trades = pd.DataFrame(columns=["ts", "event", "side", "ratio"])
@@ -286,6 +342,20 @@ def _hover_strings(node: object) -> list[str]:
 
 def _line(fig):
     return next(trace for trace in fig.data if trace.mode == "lines")
+
+
+def _finite(values) -> list[float]:
+    found: list[float] = []
+    for value in values:
+        if value is None:
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if number == number:
+            found.append(number)
+    return found
 
 
 def _assert_hidden_x_axis(fig) -> None:

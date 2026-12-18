@@ -35,15 +35,9 @@ _LITHIUM_PLAN = (
     (55, "open", "short_leading"),
     (66, "close", "short_leading"),
 )
-# Gold: same-day close, overnight close across the night session, then an
+# Gold events are matched to tick timestamps after the series is built.
+# Same-day close, overnight close across the night session, then an
 # unmatched short so the pair stays open with unequal leg lots.
-_GOLD_PLAN = (
-    (1, "open", "short_leading"),
-    (3, "close", "short_leading"),
-    (6, "open", "long_leading"),
-    (8, "close", "long_leading"),
-    (11, "open", "short_leading"),
-)
 
 _LITHIUM_KEYS = (
     (0, 0.9002),
@@ -233,9 +227,12 @@ def _ticks_for(pair: ContractPair) -> list[dict[str, object]]:
         ratios = _interpolate(len(instants), _LITHIUM_KEYS)
         trailing = _LITHIUM_TRAILING
     elif pair.name == GOLD_PAIR:
-        instants = _gold_instants()
-        ratios = _GOLD_RATIOS
-        trailing = _GOLD_TRAILING
+        points = _gold_points()
+        rows = [_tick(pair, moment, ratio, _GOLD_TRAILING) for moment, ratio in points]
+        stamps = [str(row["ts"]) for row in rows]
+        if stamps != sorted(stamps) or len(set(stamps)) != len(stamps):
+            raise RuntimeError(f"{pair.name} ticks are not strictly increasing")
+        return rows
     else:
         raise RuntimeError(f"no demo series for {pair.name}")
     if len(instants) != len(ratios):
@@ -277,7 +274,7 @@ def _trades_for(
     ticks: list[dict[str, object]],
     first_id: int,
 ) -> list[dict[str, object]]:
-    plan = _LITHIUM_PLAN if pair.name == LITHIUM_PAIR else _GOLD_PLAN
+    plan = _LITHIUM_PLAN if pair.name == LITHIUM_PAIR else _gold_plan(ticks)
     rows: list[dict[str, object]] = []
     opened: dict[str, object] | None = None
     overnight = 0
@@ -443,45 +440,75 @@ def _lithium_instants() -> tuple[datetime, ...]:
     return tuple(instants)
 
 
-def _gold_instants() -> tuple[datetime, ...]:
-    """Monday day session, Monday night through Tuesday 02:30, then Tuesday day.
+def _gold_points() -> tuple[tuple[datetime, float], ...]:
+    """Original gold anchors, plus extra prints inside open sessions.
 
-    Gaps cover the 10:15 break, lunch, the day-to-night break, and the stretch
-    from the night close to the next morning.
+    Closed gaps stay empty: the morning break, lunch, the day-to-night gap,
+    and the stretch from the night close to the next morning. Tuesday lunch
+    is skipped the same way. The extra points give both moving averages a window.
     """
-    clocks = (
-        (2026, 3, 2, 9, 0, 1),
-        (2026, 3, 2, 10, 14, 59),
-        (2026, 3, 2, 10, 30, 1),
-        (2026, 3, 2, 11, 29, 59),
-        (2026, 3, 2, 13, 30, 1),
-        (2026, 3, 2, 14, 59, 59),
-        (2026, 3, 2, 21, 0, 0),
-        (2026, 3, 2, 22, 30, 0),
-        (2026, 3, 3, 2, 30, 0),
-        (2026, 3, 3, 9, 0, 1),
-        (2026, 3, 3, 10, 14, 59),
-        (2026, 3, 3, 10, 30, 1),
-        (2026, 3, 3, 14, 59, 59),
+    legs = (
+        ((2026, 3, 2, 9, 0, 1), (2026, 3, 2, 10, 14, 59), 1.0000, 1.0200, 8),
+        ((2026, 3, 2, 10, 30, 1), (2026, 3, 2, 11, 29, 59), 1.0100, 1.0025, 6),
+        ((2026, 3, 2, 13, 30, 1), (2026, 3, 2, 14, 59, 59), 1.0000, 0.9980, 8),
+        ((2026, 3, 2, 21, 0, 0), (2026, 3, 2, 22, 30, 0), 0.9800, 0.9900, 4),
+        ((2026, 3, 2, 22, 30, 0), (2026, 3, 3, 2, 30, 0), 0.9900, 1.0025, 6),
+        ((2026, 3, 3, 9, 0, 1), (2026, 3, 3, 10, 14, 59), 1.0000, 1.0040, 6),
+        ((2026, 3, 3, 10, 30, 1), (2026, 3, 3, 11, 29, 59), 1.0150, 1.0100, 4),
+        ((2026, 3, 3, 13, 30, 1), (2026, 3, 3, 14, 59, 59), 1.0060, 1.0080, 8),
     )
-    return tuple(datetime(*parts, tzinfo=_BEIJING) for parts in clocks)
+    points: list[tuple[datetime, float]] = []
+    for start, end, left, right, interior in legs:
+        begin = datetime(*start, tzinfo=_BEIJING)
+        finish = datetime(*end, tzinfo=_BEIJING)
+        chunk = [
+            (begin, left),
+            *_fill_between(begin, finish, left, right, interior),
+            (finish, right),
+        ]
+        if points and points[-1][0] == chunk[0][0]:
+            chunk = chunk[1:]
+        points.extend(chunk)
+    return tuple(points)
 
 
-_GOLD_RATIOS = (
-    1.0000,
-    1.0200,
-    1.0100,
-    1.0025,
-    1.0000,
-    0.9980,
-    0.9800,
-    0.9900,
-    1.0025,
-    1.0000,
-    1.0040,
-    1.0150,
-    1.0080,
+def _fill_between(
+    start: datetime,
+    end: datetime,
+    left: float,
+    right: float,
+    interior: int,
+) -> list[tuple[datetime, float]]:
+    span = (end - start).total_seconds()
+    filled: list[tuple[datetime, float]] = []
+    for step in range(1, interior + 1):
+        frac = step / (interior + 1)
+        moment = start + timedelta(seconds=round(span * frac))
+        base = left + (right - left) * frac
+        wiggle = 0.003 if step % 2 else -0.003
+        filled.append((moment, base + wiggle))
+    return filled
+
+
+_GOLD_EVENTS = (
+    (datetime(2026, 3, 2, 10, 14, 59, tzinfo=_BEIJING), "open", "short_leading"),
+    (datetime(2026, 3, 2, 11, 29, 59, tzinfo=_BEIJING), "close", "short_leading"),
+    (datetime(2026, 3, 2, 21, 0, 0, tzinfo=_BEIJING), "open", "long_leading"),
+    (datetime(2026, 3, 3, 2, 30, 0, tzinfo=_BEIJING), "close", "long_leading"),
+    (datetime(2026, 3, 3, 10, 30, 1, tzinfo=_BEIJING), "open", "short_leading"),
 )
+
+
+def _gold_plan(ticks: list[dict[str, object]]) -> tuple[tuple[int, str, str], ...]:
+    by_ts = {str(row["ts"]): index for index, row in enumerate(ticks)}
+    plan: list[tuple[int, str, str]] = []
+    for moment, event, side in _GOLD_EVENTS:
+        stamp = moment.astimezone(UTC).isoformat(timespec="seconds")
+        index = by_ts.get(stamp)
+        if index is None:
+            raise RuntimeError(f"gold {event} {side} is not on a tick")
+        plan.append((index, event, side))
+    return tuple(plan)
 
 
 def _interpolate(count: int, keyframes: tuple[tuple[int, float], ...]) -> list[float]:

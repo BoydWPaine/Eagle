@@ -7,6 +7,8 @@ Config keys this module reads itself:
 
 * ``storage.db_path``
 * ``dashboard.poll_interval_seconds``
+* ``period_short`` (optional, default 13)
+* ``period_long`` (optional, default 34)
 
 Pair names, legs, price-ratio thresholds, and sessions come from
 ``eagle.config.load_contract_pairs``. This module does not read ``lce``,
@@ -29,6 +31,7 @@ import yaml
 from eagle.config import ContractPair, load_contract_pairs
 from eagle.dashboard.time import beijing_date, format_beijing
 from eagle.sessions import SessionsConfig, is_open
+from eagle.strategy import DEFAULT_PERIOD_LONG, DEFAULT_PERIOD_SHORT
 
 TICK_COLUMNS = (
     "ts",
@@ -96,6 +99,8 @@ class DashboardConfig:
     db_path: Path
     poll_interval_ms: int
     pairs: tuple[ContractPair, ...]
+    period_short: int = DEFAULT_PERIOD_SHORT
+    period_long: int = DEFAULT_PERIOD_LONG
 
 
 @dataclass(frozen=True)
@@ -142,6 +147,14 @@ def load_config(path: str | Path) -> DashboardConfig:
     if isinstance(poll_raw, bool) or not math.isfinite(poll_seconds) or poll_seconds <= 0:
         raise ValueError("dashboard.poll_interval_seconds must be a positive number")
 
+    period_short = _positive_period(
+        raw.get("period_short", DEFAULT_PERIOD_SHORT),
+        "period_short",
+    )
+    period_long = _positive_period(
+        raw.get("period_long", DEFAULT_PERIOD_LONG),
+        "period_long",
+    )
     pairs = load_contract_pairs(config_path)
     db_path = Path(str(db_value))
     if not db_path.is_absolute():
@@ -151,6 +164,8 @@ def load_config(path: str | Path) -> DashboardConfig:
         db_path=db_path,
         poll_interval_ms=round(poll_seconds * 1000),
         pairs=pairs,
+        period_short=period_short,
+        period_long=period_long,
     )
 
 
@@ -321,6 +336,13 @@ def present_trades(trades: pd.DataFrame) -> pd.DataFrame:
     frame["fees"] = [_fixed(value, 2) for value in frame["fees"]]
     frame["pnl"] = [_present_pnl(value) for value in frame["pnl"]]
     return frame
+
+
+def _positive_period(value: object, name: str) -> int:
+    """Match ``eagle.strategy``: an integer greater than or equal to 1."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer >= 1")
+    return value
 
 
 def _price(value: object) -> str:

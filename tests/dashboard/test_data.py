@@ -197,7 +197,9 @@ def test_load_ticks_and_trades_from_seed(tmp_path: Path) -> None:
     ]
     assert list(lithium.columns) == list(TRADE_COLUMNS)
     assert len(lithium_ticks) == 72
-    assert len(gold_ticks) == 13
+    assert len(gold_ticks) == 65
+    assert len(lithium_ticks) >= 34
+    assert len(gold_ticks) >= 34
     assert len(lithium) == 6
     assert len(gold) == 5
     assert set(lithium_ticks["pair"]) == {LITHIUM_PAIR}
@@ -635,6 +637,8 @@ contract_pairs:
     assert loaded.pairs[0].price_ratio.close_target == 0.9002
     assert loaded.pairs[0].price_ratio.open_high == 0.9158
     assert loaded.pairs[1].price_ratio.open_high == 1.0075
+    assert loaded.period_short == 13
+    assert loaded.period_long == 34
 
     absolute = tmp_path / "abs.yaml"
     absolute.write_text(
@@ -657,6 +661,68 @@ contract_pairs:
         encoding="utf-8",
     )
     assert tuple(pair.name for pair in load_config(swapped).pairs) == (GOLD_PAIR, LITHIUM_PAIR)
+
+
+def test_load_config_reads_optional_moving_average_periods(tmp_path: Path) -> None:
+    db = tmp_path / "eagle.db"
+    db.write_bytes(b"")
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        f"""\
+storage:
+  db_path: {db.name}
+dashboard:
+  poll_interval_seconds: 2
+period_short: 5
+period_long: 8
+contract_pairs:
+{_pair_yaml(LITHIUM_PAIR, "GFEX.li2706", "GFEX.lc2705", 0.8852, 0.9158, 0.9002)}
+""",
+        encoding="utf-8",
+    )
+    loaded = load_config(config)
+    assert loaded.period_short == 5
+    assert loaded.period_long == 8
+
+    only_short = tmp_path / "short.yaml"
+    only_short.write_text(
+        config.read_text(encoding="utf-8").replace("period_long: 8\n", ""),
+        encoding="utf-8",
+    )
+    assert load_config(only_short).period_short == 5
+    assert load_config(only_short).period_long == 34
+
+    only_long = tmp_path / "long.yaml"
+    only_long.write_text(
+        config.read_text(encoding="utf-8").replace("period_short: 5\n", ""),
+        encoding="utf-8",
+    )
+    assert load_config(only_long).period_short == 13
+    assert load_config(only_long).period_long == 8
+
+
+def test_load_config_rejects_bad_moving_average_periods(tmp_path: Path) -> None:
+    config = tmp_path / "config.yaml"
+    base = """\
+storage:
+  db_path: eagle.db
+dashboard:
+  poll_interval_seconds: 2
+"""
+    for extra, name in (
+        ("period_short: 0\n", "period_short"),
+        ("period_short: -1\n", "period_short"),
+        ("period_long: 0\n", "period_long"),
+        ("period_long: -3\n", "period_long"),
+        ("period_short: 1.5\n", "period_short"),
+        ("period_long: 2.0\n", "period_long"),
+        ("period_short: true\n", "period_short"),
+        ("period_long: false\n", "period_long"),
+        ("period_short: null\n", "period_short"),
+    ):
+        config.write_text(base + extra, encoding="utf-8")
+        with pytest.raises(ValueError, match=name):
+            load_config(config)
 
 
 def test_load_config_rejects_bad_values(tmp_path: Path) -> None:
@@ -722,9 +788,10 @@ def test_seed_skips_closed_stretches(tmp_path: Path) -> None:
     assert sum(7200 <= gap <= 7210 for gap in lithium_gaps) == 2
     # Monday 14:59:59 to Tuesday 09:00:01 Beijing.
     assert sum(gap >= 18 * 3600 for gap in lithium_gaps) == 1
-    # Gold keeps the morning break and lunch, and also the day-to-night gap.
+    # Gold keeps both morning breaks, Monday and Tuesday lunch, and the
+    # day-to-night gap. Extra prints sit inside open sessions.
     assert sum(900 <= gap <= 910 for gap in gold_gaps) == 2
-    assert sum(7200 <= gap <= 7210 for gap in gold_gaps) == 1
+    assert sum(7200 <= gap <= 7210 for gap in gold_gaps) == 2
     assert sum(20_000 <= gap <= 22_000 for gap in gold_gaps) == 1
     assert sum(23_000 <= gap <= 24_000 for gap in gold_gaps) == 1
     for moment in lithium + gold:
