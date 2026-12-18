@@ -237,7 +237,7 @@ def test_header_drops_the_subtitle_and_emphasizes_refresh_ms() -> None:
     assert refresh.children == "2000 ms"
     assert refresh.style["fontWeight"] == "700"
     assert refresh.style["color"] == "#1565c0"
-    assert "refresh" in text
+    assert "Refresh interval" in text
     assert "read-only" in text
     assert _find(app.layout, "about-open").children == "About"
 
@@ -259,7 +259,7 @@ def test_about_dialog_summarizes_the_strategy_and_shows_version() -> None:
     assert "slippage-aware limit orders" in text
     assert "gated to the session" in text
     assert _find(dialog, "about-close").children == "Close"
-    assert _find(dialog, "about-version").children == "1.0.23"
+    assert _find(dialog, "about-version").children == "Version: 1.0.23"
     assert _find(dialog, "about-version").children == software_version()
     assert about_dialog_visible("about-open") is True
     assert about_dialog_visible("about-close") is False
@@ -280,27 +280,27 @@ def test_software_version_uses_a_higher_pr_or_falls_back(
         return Result(0, "older (#21)\nMerge pull request #22 from somewhere\nlater (#24)\n")
 
     monkeypatch.setattr(dashboard_app.subprocess, "run", fake_run)
-    assert software_version() == "1.0.24"
+    assert software_version() == "Version: 1.0.24"
 
     monkeypatch.setattr(
         dashboard_app.subprocess,
         "run",
         lambda *_args, **_kwargs: Result(0, "Add moving-average open conditions (#21)\n"),
     )
-    assert software_version() == "1.0.23"
+    assert software_version() == "Version: 1.0.23"
 
     def broken(*_args, **_kwargs):
         raise OSError("no git")
 
     monkeypatch.setattr(dashboard_app.subprocess, "run", broken)
-    assert software_version() == "1.0.23"
+    assert software_version() == "Version: 1.0.23"
 
     monkeypatch.setattr(
         dashboard_app.subprocess,
         "run",
         lambda *_args, **_kwargs: Result(128, ""),
     )
-    assert software_version() == "1.0.23"
+    assert software_version() == "Version: 1.0.23"
 
 
 def test_pair_status_items_share_one_line() -> None:
@@ -356,38 +356,6 @@ def test_price_ratio_chart_is_640px_with_both_moving_averages() -> None:
         assert len(_finite_y(lines[1].y)) >= 2
         assert len(_finite_y(lines[2].y)) >= 2
         assert len(_finite_y(lines[0].y)) >= 34
-
-
-def test_thresholds_line_legend_uses_configured_periods(tmp_path: Path) -> None:
-    config = DashboardConfig(
-        db_path=tmp_path / "missing.db",
-        poll_interval_ms=60000,
-        pairs=(_pair(LITHIUM_PAIR, "GFEX.li2706", "GFEX.lc2705", 0.85, 0.95, 0.9),),
-        period_short=5,
-        period_long=8,
-    )
-    app = create_app(config, now=_MONDAY_MORNING)
-    tab = _tab_list(app)[0]
-    paragraph = next(
-        item
-        for item in _walk(tab)
-        if isinstance(getattr(item, "children", None), list)
-        and any(
-            isinstance(child, str) and str(child).startswith("Thresholds ")
-            for child in item.children
-        )
-    )
-    children = list(paragraph.children)
-    assert str(children[0]).startswith("Thresholds ")
-    assert children[-1] == "MA(8)"
-    assert "MA(5)" in children
-    swatches = [
-        child.style["background"]
-        for child in children
-        if not isinstance(child, str) and isinstance(getattr(child, "style", None), dict)
-    ]
-    assert swatches == [MA_SHORT_COLOR, MA_LONG_COLOR]
-    assert _find(app.layout, "refresh-ms").children == "60000 ms"
 
 
 def _finite_y(values) -> list[float]:

@@ -27,7 +27,7 @@ from eagle.dashboard.data import (
     trades_to_csv,
     trades_to_records,
 )
-from eagle.dashboard.figures import MA_LONG_COLOR, MA_SHORT_COLOR, format_threshold, ratio_figure
+from eagle.dashboard.figures import format_threshold, ratio_figure
 
 _GRAPH = {"height": "640px"}
 _REFRESH_MS_COLOR = "#1565c0"
@@ -178,8 +178,6 @@ def build_pair_view(
         open_low=thresholds.open_low,
         close_target=thresholds.close_target,
         open_high=thresholds.open_high,
-        period_short=config.period_short,
-        period_long=config.period_long,
     )
     return {
         "figure": figure,
@@ -189,10 +187,7 @@ def build_pair_view(
 
 
 def _layout(config: DashboardConfig, views: dict[str, dict[str, object]]):
-    tabs = [
-        _pair_tab(pair, views[pair.name], config.period_short, config.period_long)
-        for pair in config.pairs
-    ]
+    tabs = [_pair_tab(pair, views[pair.name]) for pair in config.pairs]
     first = config.pairs[0].name if config.pairs else None
     return html.Div(
         [
@@ -216,12 +211,14 @@ def _layout(config: DashboardConfig, views: dict[str, dict[str, object]]):
     )
 
 
-def _pair_tab(
-    pair: ContractPair,
-    view: dict[str, object],
-    period_short: int,
-    period_long: int,
-):
+def _pair_tab(pair: ContractPair, view: dict[str, object]):
+    ratio = pair.price_ratio
+    caption = (
+        "Thresholds "
+        f"open_low {format_threshold(ratio.open_low)} · "
+        f"close_target {format_threshold(ratio.close_target)} · "
+        f"open_high {format_threshold(ratio.open_high)}"
+    )
     return dcc.Tab(
         label=pair.name,
         value=pair.name,
@@ -230,15 +227,9 @@ def _pair_tab(
                 html.Div(
                     view["status"],
                     id={"type": "status", "pair": pair.name},
-                    style={
-                        **_CARD,
-                        "margin": "0 0 8px",
-                        "padding": "6px 12px",
-                        "lineHeight": "1.3",
-                        "overflowX": "auto",
-                    },
+                    style={**_CARD, "margin": "0 0 12px", "lineHeight": "1.5"},
                 ),
-                _thresholds_line(pair, period_short, period_long),
+                html.P(caption, style={"margin": "0 0 8px", "color": "#444"}),
                 html.Section(
                     [
                         html.H2(
@@ -307,7 +298,7 @@ def _header(config: DashboardConfig):
                     ),
                     html.P(
                         [
-                            "refresh ",
+                            "Refresh interval: ",
                             html.Span(
                                 f"{config.poll_interval_ms} ms",
                                 id="refresh-ms",
@@ -337,45 +328,6 @@ def _header(config: DashboardConfig):
             "gap": "16px",
             "margin": "0 0 8px",
         },
-    )
-
-
-def _thresholds_line(pair: ContractPair, period_short: int, period_long: int):
-    ratio = pair.price_ratio
-    caption = (
-        "Thresholds "
-        f"open_low {format_threshold(ratio.open_low)} · "
-        f"close_target {format_threshold(ratio.close_target)} · "
-        f"open_high {format_threshold(ratio.open_high)}"
-    )
-    return html.P(
-        [
-            caption,
-            _ma_swatch(MA_SHORT_COLOR),
-            f"MA({period_short})",
-            _ma_swatch(MA_LONG_COLOR),
-            f"MA({period_long})",
-        ],
-        style={
-            "margin": "0 0 8px",
-            "color": "#444",
-            "display": "flex",
-            "alignItems": "center",
-            "flexWrap": "wrap",
-        },
-    )
-
-
-def _ma_swatch(color: str):
-    return html.Span(
-        style={
-            "display": "inline-block",
-            "width": "18px",
-            "height": "3px",
-            "background": color,
-            "margin": "0 6px 0 14px",
-            "verticalAlign": "middle",
-        }
     )
 
 
@@ -470,7 +422,7 @@ def software_version() -> str:
     A checkout with no ``.git`` directory, or no higher pull request, stays
     on the fallback so the dialog still renders.
     """
-    return f"1.0.{_latest_pr_number()}"
+    return f"Version: 1.0.{_latest_pr_number()}"
 
 
 def _latest_pr_number() -> int:
