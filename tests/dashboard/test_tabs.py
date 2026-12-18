@@ -17,7 +17,6 @@ from eagle.dashboard.data import (
     load_trades,
     trades_to_records,
 )
-#from eagle.dashboard.figures import format_threshold
 from eagle.dashboard.figures import MA_LONG_COLOR, MA_SHORT_COLOR, format_threshold
 from eagle.dashboard.seed import GOLD_PAIR, LITHIUM_PAIR
 from eagle.dashboard.time import format_beijing
