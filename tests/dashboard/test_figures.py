@@ -12,6 +12,7 @@ import pytest
 from eagle.dashboard.figures import (
     MA_LONG_COLOR,
     MA_SHORT_COLOR,
+    PRICE_RATIO_LINE_COLOR,
     format_leg_price,
     format_threshold,
     ratio_figure,
@@ -271,11 +272,11 @@ def test_moving_average_lines_use_configured_periods() -> None:
     )
     lines = [trace for trace in fig.data if trace.mode == "lines"]
     assert [trace.name for trace in lines] == ["price ratio", "MA(2)", "MA(4)"]
-    assert lines[0].line.color == "#9467bd"
+    assert lines[0].line.color == PRICE_RATIO_LINE_COLOR
     assert lines[1].line.color == MA_SHORT_COLOR
     assert lines[2].line.color == MA_LONG_COLOR
-    assert MA_SHORT_COLOR not in {"#9467bd", "green", "red", "#444444"}
-    assert MA_LONG_COLOR not in {"#9467bd", "green", "red", "#444444"}
+    assert MA_SHORT_COLOR not in {PRICE_RATIO_LINE_COLOR, "green", "red", "black"}
+    assert MA_LONG_COLOR not in {PRICE_RATIO_LINE_COLOR, "green", "red", "black"}
     assert MA_SHORT_COLOR != MA_LONG_COLOR
     assert _finite(lines[0].y) == ratios
     # min_periods equals the period, so the first period-1 points are empty.

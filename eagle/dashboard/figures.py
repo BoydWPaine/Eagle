@@ -24,6 +24,7 @@ _MARKERS = (
     ("close", None, "close", "x", "black"),
 )
 
+PRICE_RATIO_LINE_COLOR = "#9467bd"
 # Distinct from the purple price-ratio line and the green/red thresholds.
 MA_SHORT_COLOR = "#1f77b4"
 MA_LONG_COLOR = "#ff7f0e"
@@ -76,7 +77,7 @@ def ratio_figure(
             y=ys,
             mode="lines",
             name="price ratio",
-            line={"color": "#9467bd", "width": 2},
+            line={"color": PRICE_RATIO_LINE_COLOR, "width": 2},
             connectgaps=True,
             customdata=labels,
             hovertemplate=_LINE_HOVER,
@@ -91,8 +92,8 @@ def ratio_figure(
     )
     _add_trade_markers(fig, ticks, trades)
     thresholds = (
-        ("open_low", open_low, "green", "bottom left"),
-        ("close_target", close_target, "#444444", "top left"),
+        ("open_low", open_low, "green", "bottom right"),
+        ("close_target", close_target, "black", "top left"),
         ("open_high", open_high, "red", "top right"),
     )
     for label, value, line_color, position in thresholds:
@@ -103,7 +104,7 @@ def ratio_figure(
             line_width=1.5,
             annotation_text=f"{label} {format_threshold(value)}",
             annotation_position=position,
-            annotation_font_size=11,
+            annotation_font_size=18,
             annotation_font_color=line_color,
         )
     fig.update_layout(
@@ -114,12 +115,12 @@ def ratio_figure(
             "yanchor": "top",
             "y": -0.18,
             "x": 0,
-            "font": {"size": 11},
+            "font": {"size": 18},
         },
         template="plotly_white",
         hovermode="closest",
         uirevision="eagle",
-        font={"family": "Inter, Segoe UI, sans-serif", "size": 12},
+        font={"family": "Inter, Segoe UI, sans-serif", "size": 18},
     )
     fig.update_xaxes(
         type="linear",

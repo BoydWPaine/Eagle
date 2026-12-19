@@ -259,7 +259,6 @@ def test_about_dialog_summarizes_the_strategy_and_shows_version() -> None:
     assert "slippage-aware limit orders" in text
     assert "gated to the session" in text
     assert _find(dialog, "about-close").children == "Close"
-    assert _find(dialog, "about-version").children == "Version: 1.0.23"
     assert _find(dialog, "about-version").children == software_version()
     assert about_dialog_visible("about-open") is True
     assert about_dialog_visible("about-close") is False
