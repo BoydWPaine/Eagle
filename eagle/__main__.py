@@ -169,21 +169,25 @@ def main(
                 api,
                 order_wait_s=config.order_wait_s,
                 slippage_ticks=config.slippage_ticks,
+                order_retry_times=config.order_retry_times,
             ),
             pairs=config.contract_pairs,
             order_type=config.order_type,
             ignore_sessions=args.ignore_sessions,
             order_wait_s=config.order_wait_s,
             slippage_ticks=config.slippage_ticks,
+            order_retry_times=config.order_retry_times,
             period_short=config.period_short,
             period_long=config.period_long,
         )
         logger.info(
-            "started backend=%s order_type=%s order_wait_s=%s slippage_ticks=%s pairs=%s",
+            "started backend=%s order_type=%s order_wait_s=%s slippage_ticks=%s "
+            "order_retry_times=%s pairs=%s",
             backend,
             config.order_type,
             engine.order_wait_s,
             engine.slippage_ticks,
+            engine.order_retry_times,
             ", ".join(pair.name for pair in config.contract_pairs),
         )
         engine.run(max_polls=args.max_polls)
@@ -212,6 +216,7 @@ def _with_mode(config: Config, mode: str) -> Config:
         order_type=config.order_type,
         order_wait_s=config.order_wait_s,
         slippage_ticks=config.slippage_ticks,
+        order_retry_times=config.order_retry_times,
         db_path=config.db_path,
         sessions=config.sessions,
         contract_pairs=config.contract_pairs,

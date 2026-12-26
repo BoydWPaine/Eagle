@@ -10,7 +10,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from eagle.config import DEFAULT_ORDER_WAIT_S, DEFAULT_SLIPPAGE_TICKS, ContractPair
+from eagle.config import (
+    DEFAULT_ORDER_RETRY_TIMES,
+    DEFAULT_ORDER_WAIT_S,
+    DEFAULT_SLIPPAGE_TICKS,
+    ContractPair,
+)
 from eagle.execution import FILLED, ExecutionError, OrderReport, OrderRequest, PaperExecutor
 from eagle.fees import close_fee_kind, net_pnl, pair_fees
 from eagle.market import LegQuote
@@ -55,6 +60,7 @@ class Engine:
         ignore_sessions: bool = False,
         order_wait_s: float = DEFAULT_ORDER_WAIT_S,
         slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+        order_retry_times: int = DEFAULT_ORDER_RETRY_TIMES,
         period_short: int = DEFAULT_PERIOD_SHORT,
         period_long: int = DEFAULT_PERIOD_LONG,
     ) -> None:
@@ -69,6 +75,7 @@ class Engine:
         self.order_type = order_type
         self.order_wait_s = float(order_wait_s)
         self.slippage_ticks = slippage_ticks
+        self.order_retry_times = _require_retry_times(order_retry_times)
         self.period_short = _require_period(period_short, "period_short")
         self.period_long = _require_period(period_long, "period_long")
         self.clock = clock or (lambda: datetime.now(UTC))
@@ -303,6 +310,7 @@ class Engine:
             plan,
             order_wait_s=self.order_wait_s,
             slippage_ticks=self.slippage_ticks,
+            order_retry_times=self.order_retry_times,
             sleeper=self.sleeper,
         )
         _log_reports(pair.name, result.reports)
@@ -514,6 +522,12 @@ def _require_period(value: int, name: str) -> int:
     return value
 
 
+def _require_retry_times(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ExecutionError("order_retry_times must be an integer >= 1")
+    return value
+
+
 def _log_reports(pair_name: str, reports: list[OrderReport] | tuple[OrderReport, ...]) -> None:
     for report in reports:
         price = report.request.limit_price
@@ -658,6 +672,7 @@ def run_offline_session(
             pairs=config.contract_pairs,
             order_type=config.order_type,
             ignore_sessions=ignore_sessions,
+            order_retry_times=config.order_retry_times,
             period_short=config.period_short,
             period_long=config.period_long,
         )

@@ -16,6 +16,7 @@ MODES = ("sim", "live")
 ORDER_TYPES = ("market", "limit")
 DEFAULT_ORDER_WAIT_S = 2.0
 DEFAULT_SLIPPAGE_TICKS = 2
+DEFAULT_ORDER_RETRY_TIMES = 2
 _PLACEHOLDER_MARKERS = ("YOUR_", "CHANGEME", "PLACEHOLDER")
 
 
@@ -175,6 +176,7 @@ class Config:
     order_type: str
     order_wait_s: float
     slippage_ticks: int
+    order_retry_times: int
     db_path: str
     sessions: SessionsConfig
     contract_pairs: tuple[ContractPair, ...]
@@ -253,6 +255,7 @@ def offline_config() -> Config:
         order_type="limit",
         order_wait_s=DEFAULT_ORDER_WAIT_S,
         slippage_ticks=DEFAULT_SLIPPAGE_TICKS,
+        order_retry_times=DEFAULT_ORDER_RETRY_TIMES,
         db_path="data/eagle.sqlite3",
         sessions=sessions,
         contract_pairs=_builtin_pairs(),
@@ -269,6 +272,7 @@ _ENGINE_KEYS = {
     "order_type",
     "order_wait_s",
     "slippage_ticks",
+    "order_retry_times",
     "market",
     "sessions",
     "storage",
@@ -329,6 +333,10 @@ def load_config(path: str | Path) -> Config:
     )
     if slippage_ticks < 0:
         raise ConfigError("slippage_ticks must be >= 0")
+    order_retry_times = _period(
+        _optional(data, "order_retry_times", DEFAULT_ORDER_RETRY_TIMES, "order_retry_times"),
+        "order_retry_times",
+    )
     storage = _require_mapping(
         _require_key(data, "storage", "config"),
         "storage",
@@ -354,6 +362,7 @@ def load_config(path: str | Path) -> Config:
         order_type=order_type,
         order_wait_s=order_wait_s,
         slippage_ticks=slippage_ticks,
+        order_retry_times=order_retry_times,
         db_path=db_path,
         sessions=top_sessions,
         contract_pairs=pairs,

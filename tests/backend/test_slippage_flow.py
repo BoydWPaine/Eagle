@@ -12,7 +12,12 @@ from types import SimpleNamespace
 import pytest
 from tests.backend.support import leg, pair, prime
 
-from eagle.config import DEFAULT_ORDER_WAIT_S, DEFAULT_SLIPPAGE_TICKS, ContractPair
+from eagle.config import (
+    DEFAULT_ORDER_RETRY_TIMES,
+    DEFAULT_ORDER_WAIT_S,
+    DEFAULT_SLIPPAGE_TICKS,
+    ContractPair,
+)
 from eagle.engine import Engine
 from eagle.execution import FillReport, PaperExecutor, TqExecutor
 from eagle.fees import net_pnl, pair_fees
@@ -283,6 +288,7 @@ def _start(
     order_type: str = "limit",
     order_wait_s: float = DEFAULT_ORDER_WAIT_S,
     slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+    order_retry_times: int = DEFAULT_ORDER_RETRY_TIMES,
     positions: dict[str, object] | None = None,
     clock: object | None = None,
     seed: object | None = None,
@@ -314,6 +320,7 @@ def _start(
             sleeper=_record,
             order_wait_s=order_wait_s,
             slippage_ticks=slippage_ticks,
+            order_retry_times=order_retry_times,
             period_short=periods["period_short"],
             period_long=periods["period_long"],
         )
@@ -374,6 +381,7 @@ def test_parameter_defaults(tmp_path):
     executor = SlippageExecutor(object())
     assert executor.order_wait_s == 2.0
     assert executor.slippage_ticks == 2
+    assert executor.order_retry_times == 2
     assert TqExecutor(object()).order_wait_s == 2.0
     storage = Storage(tmp_path / "eagle.sqlite3")
     try:
@@ -386,6 +394,7 @@ def test_parameter_defaults(tmp_path):
         )
         assert engine.order_wait_s == 2.0
         assert engine.slippage_ticks == 2
+        assert engine.order_retry_times == 2
     finally:
         storage.close()
 
@@ -843,6 +852,7 @@ def scenario_rejected_then_filled(tmp_path: Path) -> SimpleNamespace:
             Script(3, 710),
         ],
         spec,
+        order_retry_times=3,
     )
     try:
         assert run.engine.step(_open_quotes(spec))[spec.name] == "open"

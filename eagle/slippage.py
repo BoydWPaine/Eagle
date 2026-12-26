@@ -4,8 +4,9 @@ Pure helpers decide the limit and the next step. `SlippageExecutor` drives a
 TqApi-like object (`get_quote`, `insert_order`, `cancel_order`, `wait_update`,
 `get_trade`) through `TqExecutor`. Paper fills do not use this module.
 
-`order_wait_s` and `slippage_ticks` come from config. `Engine` passes them
-into `execute_spread`. The constructor defaults match the config defaults.
+`order_wait_s`, `slippage_ticks`, and `order_retry_times` come from config.
+`Engine` passes them into `execute_spread`. The constructor defaults match
+the config defaults.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 
-from eagle.config import DEFAULT_ORDER_WAIT_S, DEFAULT_SLIPPAGE_TICKS
+from eagle.config import DEFAULT_ORDER_RETRY_TIMES, DEFAULT_ORDER_WAIT_S, DEFAULT_SLIPPAGE_TICKS
 from eagle.execution import (
     REJECTED,
     ExecutionError,
@@ -44,6 +45,9 @@ LEADING_ZERO = "slippage leading zero fill"
 URGENT_RETRY = "slippage urgent-close retry"
 CLOSE_RETRY = "slippage close retry"
 CLOSE_FILLED = "slippage close filled"
+CLOSE_STOPPED = "slippage close stopped"
+TRAILING_STOPPED = "slippage trailing stopped"
+UNWIND_STOPPED = "slippage urgent unwind stopped"
 
 
 @dataclass(frozen=True)
@@ -211,13 +215,16 @@ class SlippageExecutor:
         api: object,
         order_wait_s: float = DEFAULT_ORDER_WAIT_S,
         slippage_ticks: int = DEFAULT_SLIPPAGE_TICKS,
+        order_retry_times: int = DEFAULT_ORDER_RETRY_TIMES,
     ) -> None:
         self.api = api
         self.order_wait_s = float(order_wait_s)
         self.slippage_ticks = slippage_ticks
+        self.order_retry_times = _require_retry_times(order_retry_times)
         self._sender = TqExecutor(api, order_wait_s=self.order_wait_s)
         self._sleeper: Callable[[float], None] = time.sleep
         self._order_wait_s = self.order_wait_s
+        self._order_retry_times = self.order_retry_times
 
     def execute_spread(
         self,
@@ -225,20 +232,27 @@ class SlippageExecutor:
         *,
         order_wait_s: float | None = None,
         slippage_ticks: int | None = None,
+        order_retry_times: int | None = None,
         sleeper: Callable[[float], None] | None = None,
     ) -> SpreadResult:
         wait = self.order_wait_s if order_wait_s is None else float(order_wait_s)
         ticks = self.slippage_ticks if slippage_ticks is None else slippage_ticks
+        retries = (
+            self.order_retry_times
+            if order_retry_times is None
+            else _require_retry_times(order_retry_times)
+        )
         self._sender.order_wait_s = wait
         self._order_wait_s = wait
+        self._order_retry_times = retries
         self._sleeper = sleeper if sleeper is not None else time.sleep
         if plan.action == OPEN:
-            return self._open(plan, ticks)
+            return self._open(plan, ticks, retries)
         if plan.action == CLOSE:
-            return self._close(plan, ticks)
+            return self._close(plan, ticks, retries)
         raise ExecutionError(f"no slippage flow for action {plan.action}")
 
-    def _open(self, plan: SpreadPlan, slippage_ticks: int) -> SpreadResult:
+    def _open(self, plan: SpreadPlan, slippage_ticks: int, order_retry_times: int) -> SpreadResult:
         leading = plan.leading
         ticks = attempt_ticks(slippage_ticks, 0, urgent=False)
         first = self._submit_one(
@@ -294,20 +308,39 @@ class SlippageExecutor:
                 plan,
                 self._close_slices(plan, urgent, filled, same_day=True),
                 slippage_ticks,
+                order_retry_times,
                 refresh_first=True,
                 urgent=True,
                 retry_label=URGENT_RETRY,
             )
+            if _filled_volume(chased) < filled:
+                logger.error(
+                    "pair=%s %s after order_retry_times=%s attempts; "
+                    "unfilled remainder will wait for the next poll",
+                    plan.pair,
+                    UNWIND_STOPPED,
+                    order_retry_times,
+                )
             return SpreadResult((first, *chased), "unwound")
         chased = self._chase(
             plan,
             plan.trailing,
             plan.trailing.volume,
             slippage_ticks,
+            order_retry_times,
             refresh_first=True,
             urgent=False,
             retry_label=TRAILING_RETRY,
         )
+        if _filled_volume(chased) < plan.trailing.volume:
+            logger.error(
+                "pair=%s %s after order_retry_times=%s attempts; "
+                "unfilled remainder will wait for the next poll",
+                plan.pair,
+                TRAILING_STOPPED,
+                order_retry_times,
+            )
+            return SpreadResult((first, *chased), "incomplete")
         leading_px = volume_weighted_price(_fills_of((first,)))
         trailing_px = volume_weighted_price(_fills_of(chased))
         logger.info(
@@ -319,7 +352,7 @@ class SlippageExecutor:
         )
         return SpreadResult((first, *chased), "filled", leading_px, trailing_px)
 
-    def _close(self, plan: SpreadPlan, slippage_ticks: int) -> SpreadResult:
+    def _close(self, plan: SpreadPlan, slippage_ticks: int, order_retry_times: int) -> SpreadResult:
         same_day = _opened_same_day(plan)
         slices: list[_Slice] = []
         slices.extend(
@@ -332,10 +365,23 @@ class SlippageExecutor:
             plan,
             slices,
             slippage_ticks,
+            order_retry_times,
             refresh_first=False,
             urgent=False,
             retry_label=CLOSE_RETRY,
         )
+        if (
+            _filled_for(reports, LEADING) < plan.leading.volume
+            or _filled_for(reports, TRAILING) < plan.trailing.volume
+        ):
+            logger.error(
+                "pair=%s %s after order_retry_times=%s attempts; "
+                "unfilled remainder will wait for the next poll",
+                plan.pair,
+                CLOSE_STOPPED,
+                order_retry_times,
+            )
+            return SpreadResult(reports, "incomplete")
         leading_px = volume_weighted_price(_fills_for(reports, LEADING))
         trailing_px = volume_weighted_price(_fills_for(reports, TRAILING))
         logger.info(
@@ -383,6 +429,7 @@ class SlippageExecutor:
         leg: SpreadLeg,
         volume: int,
         slippage_ticks: int,
+        order_retry_times: int,
         *,
         refresh_first: bool,
         urgent: bool,
@@ -392,6 +439,7 @@ class SlippageExecutor:
             plan,
             [_Slice(leg, leg.offset, volume)],
             slippage_ticks,
+            order_retry_times,
             refresh_first=refresh_first,
             urgent=urgent,
             retry_label=retry_label,
@@ -402,6 +450,7 @@ class SlippageExecutor:
         plan: SpreadPlan,
         slices: list[_Slice],
         slippage_ticks: int,
+        order_retry_times: int,
         *,
         refresh_first: bool,
         urgent: bool,
@@ -410,7 +459,7 @@ class SlippageExecutor:
         reports: list[OrderReport] = []
         pending = list(slices)
         attempt = 0
-        while pending:
+        while pending and attempt < order_retry_times:
             ticks = attempt_ticks(slippage_ticks, attempt, urgent=urgent)
             refresh = refresh_first or attempt > 0
             requests: list[OrderRequest] = []
@@ -431,17 +480,20 @@ class SlippageExecutor:
             batch = self._sender.submit(requests)
             reports.extend(batch)
             nxt: list[_Slice] = []
+            last_attempt = attempt + 1 >= order_retry_times
             for sl, report in zip(pending, batch, strict=True):
                 left = unfilled_volume(report.request.volume, report.filled_volume)
                 if left <= 0:
                     continue
                 nxt.append(_Slice(sl.leg, report.request.offset, left))
-                self._pause_if_rejected(plan, report)
+                self._pause_if_rejected(plan, report, pause=not last_attempt)
             pending = nxt
             attempt += 1
         return tuple(reports)
 
-    def _pause_if_rejected(self, plan: SpreadPlan, report: OrderReport) -> None:
+    def _pause_if_rejected(
+        self, plan: SpreadPlan, report: OrderReport, *, pause: bool = True
+    ) -> None:
         if report.status != REJECTED:
             return
         logger.error(
@@ -453,7 +505,8 @@ class SlippageExecutor:
             report.request.volume,
             report.message,
         )
-        self._sleeper(self._order_wait_s)
+        if pause:
+            self._sleeper(self._order_wait_s)
 
     def _submit_one(
         self,
@@ -540,6 +593,12 @@ class SlippageExecutor:
         )
 
 
+def _require_retry_times(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ExecutionError("order_retry_times must be an integer >= 1")
+    return value
+
+
 def _fills_of(reports: tuple[OrderReport, ...] | list[OrderReport]) -> list[FillReport]:
     found: list[FillReport] = []
     for report in reports:
@@ -547,12 +606,20 @@ def _fills_of(reports: tuple[OrderReport, ...] | list[OrderReport]) -> list[Fill
     return found
 
 
-def _fills_for(reports: list[OrderReport], role: str) -> list[FillReport]:
+def _fills_for(reports: tuple[OrderReport, ...] | list[OrderReport], role: str) -> list[FillReport]:
     found: list[FillReport] = []
     for report in reports:
         if report.request.leg == role:
             found.extend(report.fills)
     return found
+
+
+def _filled_volume(reports: tuple[OrderReport, ...] | list[OrderReport]) -> int:
+    return sum(report.filled_volume for report in reports)
+
+
+def _filled_for(reports: tuple[OrderReport, ...] | list[OrderReport], role: str) -> int:
+    return sum(report.filled_volume for report in reports if report.request.leg == role)
 
 
 def _opposite(direction: str) -> str:
