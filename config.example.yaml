@@ -32,6 +32,10 @@ order_wait_s: 2
 # Ticks through the book on the first send. A retry uses twice this many.
 slippage_ticks: 2
 
+# Total send attempts for one close, trailing chase, or urgent unwind.
+# Default 2 is the first send plus one retry. An integer >= 1. Missing uses 2.
+order_retry_times: 2
+
 # Simple moving averages of each pair's price ratio. Both must confirm an open.
 # One point is one poll of that pair. The current poll is included. Integers >= 1.
 period_short: 13
